@@ -39,8 +39,7 @@ static int setNonBlocking(int fd){
     if (flags == -1) {
         return -1;
     }
-
-    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK); // here is where we make it fd non-blocking
 }
 
 static void simulatedNetwork(void* arg){

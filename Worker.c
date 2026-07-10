@@ -86,11 +86,11 @@ void worker_run(struct Worker* worker, struct GreenThread* gt){
     current_worker = worker;
     worker_set_current_thread(worker, gt);
 
-    if (gt->state != GT_DONE) {
-        gt->state = GT_RUNNING;
+    if (gt->state != DONE) {
+        gt->state = RUNNING;
         if (swapcontext(&worker->scheduler_context, &gt->context) == -1) {
             perror("swapcontext");
-            gt->state = GT_DONE;
+            gt->state = DONE;
         }
     }
 }
@@ -114,6 +114,11 @@ struct GreenThread* worker_find_runnable_thread(struct Worker* worker){
     }
 
     vm_poll_events(worker->vm);
+    // okay his is interesting beacuse 
+    //this should be not here i think 
+    //so it should may be more parallel without like this
+    //this is wierd it makes thread not wakeup when they should actually 
+    //this is not the greatest way to do it feels very weird
 
     struct GreenThread* gt = worker_dequeue(worker);
     if (gt != NULL) {
@@ -151,10 +156,10 @@ void* worker_main(void* arg){
 
         worker_run(worker, gt);
 
-        if (gt->state == GT_DONE) {
+        if (gt->state == DONE) {
             atomic_fetch_sub(&worker->vm->activeThreadCount, 1);
             gt_destroy(gt);
-        } else if (gt->state == GT_READY) {
+        } else if (gt->state == READY) {
             if (worker_enqueue(worker, gt) != 0) {
                 fprintf(stderr, "worker %d run queue is full while rescheduling gt %d\n",
                     worker->id,

@@ -12,25 +12,21 @@ struct Worker;
 typedef void (*GreenThreadFn)(void* arg);
 
 enum GreenThreadState {
-    GT_READY,
-    GT_RUNNING,
-    GT_WAITING,
-    GT_DONE
+    READY,
+    RUNNING,
+    WAITING,
+    DONE
 };
 
 struct GreenThread {
-
     int id;
     enum GreenThreadState state;
-
     // struct GreenThread* next; i am using array then do i need this ? 
     void* stack; // stack mem
     size_t stack_size;
     GreenThreadFn fn;
     void* arg;
-    
-    ucontext_t context; // registers + stack pointer + program counter
-
+    ucontext_t context; // registers + stack pointer + program counter + other stuff
 };
 
 struct GreenThread* gt_create(int id, GreenThreadFn fn, void* arg);

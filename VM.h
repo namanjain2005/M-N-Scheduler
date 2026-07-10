@@ -20,7 +20,7 @@ struct TimerWaiter {
 struct FdWaiter {
     int active;
     int fd;
-    short events;
+    short events; // should this not be enum
     struct GreenThread* thread;
 };
 

@@ -1,3 +1,7 @@
+#if !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "VM.h"
 
 #include <errno.h>
@@ -7,7 +11,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#if !defined(CLOCK_MONOTONIC)
+#include <sys/time.h>
+#endif
+
 static unsigned long long nowMs(void){
+#if defined(CLOCK_MONOTONIC)
     struct timespec ts;
 
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
@@ -16,6 +25,16 @@ static unsigned long long nowMs(void){
 
     return ((unsigned long long)ts.tv_sec * 1000ull) +
         ((unsigned long long)ts.tv_nsec / 1000000ull);
+#else
+    struct timeval tv;
+
+    if (gettimeofday(&tv, NULL) != 0) {
+        return 0;
+    }
+
+    return ((unsigned long long)tv.tv_sec * 1000ull) +
+        ((unsigned long long)tv.tv_usec / 1000ull);
+#endif
 }
 
 static void wakeThread(struct VM* vm, struct GreenThread* gt){
@@ -23,10 +42,10 @@ static void wakeThread(struct VM* vm, struct GreenThread* gt){
         return;
     }
 
-    gt->state = GT_READY;
+    gt->state = READY;
     if (enqueueRunQueue(&vm->globalQueue, gt) != 0) {
         fprintf(stderr, "global run queue is full while waking gt %d\n", gt->id);
-        gt->state = GT_DONE;
+        gt->state = DONE;
         atomic_fetch_sub(&vm->activeThreadCount, 1);
         gt_destroy(gt);
     }
@@ -90,20 +109,19 @@ int vm_run(struct VM* vm){
         return -1;
     }
 
-    for (int i = 0; i < vm->workerCount; i++) {
-        if (pthread_create(&vm->workers[i].os_thread, NULL, worker_main, &vm->workers[i]) != 0) {
+    for (int i = 0; i < vm->workerCount; i++){
+        if (pthread_create(&vm->workers[i].os_thread, NULL, worker_main, &vm->workers[i]) != 0){
             perror("pthread_create");
             return -1;
         }
     }
 
-    for (int i = 0; i < vm->workerCount; i++) {
-        if (pthread_join(vm->workers[i].os_thread, NULL) != 0) {
+    for (int i = 0; i < vm->workerCount; i++){
+        if (pthread_join(vm->workers[i].os_thread, NULL) != 0){
             perror("pthread_join");
             return -1;
         }
     }
-
     return 0;
 }
 
@@ -125,6 +143,14 @@ int vm_register_sleep(struct VM* vm, struct GreenThread* gt, int milliseconds){
         return -1;
     }
 
+    if (gt->state == WAITING || gt->state == DONE) {
+        return -1;
+    }
+
+    if (milliseconds < 0) {
+        milliseconds = 0;
+    }
+
     unsigned long long deadline = nowMs() + (unsigned long long)milliseconds;
 
     pthread_mutex_lock(&vm->eventLock);
@@ -133,7 +159,7 @@ int vm_register_sleep(struct VM* vm, struct GreenThread* gt, int milliseconds){
             vm->timerWaiters[i].active = 1;
             vm->timerWaiters[i].deadlineMs = deadline;
             vm->timerWaiters[i].thread = gt;
-            gt->state = GT_WAITING;
+            gt->state = WAITING;
             pthread_mutex_unlock(&vm->eventLock);
             return 0;
         }
@@ -148,6 +174,10 @@ int vm_register_readable(struct VM* vm, struct GreenThread* gt, int fd){
         return -1;
     }
 
+    if (gt->state == WAITING || gt->state == DONE) {
+        return -1;
+    }
+
     pthread_mutex_lock(&vm->eventLock);
     for (int i = 0; i < MAX_EVENT_WAITERS; i++) {
         if (!vm->fdWaiters[i].active) {
@@ -155,7 +185,7 @@ int vm_register_readable(struct VM* vm, struct GreenThread* gt, int fd){
             vm->fdWaiters[i].fd = fd;
             vm->fdWaiters[i].events = POLLIN;
             vm->fdWaiters[i].thread = gt;
-            gt->state = GT_WAITING;
+            gt->state = WAITING;
             pthread_mutex_unlock(&vm->eventLock);
             return 0;
         }

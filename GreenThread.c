@@ -16,9 +16,9 @@
 static void gt_thread_trampoline(uintptr_t arg_ptr){
     struct GreenThread* gt = (struct GreenThread*)arg_ptr;
 
-    gt->state = GT_RUNNING;
+    gt->state = RUNNING;
     gt->fn(gt->arg);
-    gt->state = GT_DONE;
+    gt->state = DONE;
 
     struct Worker* current = worker_get_current();
     if (current != NULL) {
@@ -38,7 +38,7 @@ struct GreenThread* gt_create(int id, GreenThreadFn fn, void* arg){
     gt->id = id;
     gt->fn = fn;
     gt->arg = arg;
-    gt->state = GT_READY;
+    gt->state = READY;
     gt->stack_size = GT_DEFAULT_STACK_SIZE;
     gt->stack = malloc(gt->stack_size);
     if(!gt->stack){
@@ -54,7 +54,6 @@ struct GreenThread* gt_create(int id, GreenThreadFn fn, void* arg){
     gt->context.uc_stack.ss_size = gt->stack_size;
     gt->context.uc_link = NULL;
     makecontext(&gt->context,(void(*)(void))gt_thread_trampoline,1,(uintptr_t)gt);
-
     return gt;
 }
 
@@ -106,7 +105,7 @@ void gt_yield(){
     if(!gt){
         return;
     }
-    gt->state = GT_READY;
+    gt->state = READY;
     swapcontext(&gt->context, &worker->scheduler_context);
 }
 
@@ -115,7 +114,6 @@ void gt_sleep_ms(int milliseconds){
     if(!worker || !worker_get_current_thread(worker)){
         return;
     }
-
     if (milliseconds < 0) {
         milliseconds = 0;
     }
@@ -125,7 +123,6 @@ void gt_sleep_ms(int milliseconds){
         gt_yield();
         return;
     }
-
     swapcontext(&gt->context, &worker->scheduler_context);
 }
 
@@ -147,6 +144,7 @@ int gt_wait_readable(int fd){
 ssize_t gt_read(int fd, void* buffer, size_t size){
     for (;;) {
         ssize_t bytesRead = read(fd, buffer, size);
+        // note this read can be nonblocking given fd was properly configured
         if (bytesRead >= 0) {
             return bytesRead;
         }
