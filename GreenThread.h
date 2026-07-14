@@ -6,10 +6,13 @@
 #include <ucontext.h>
 
 struct Worker;
+struct VM;
+struct GreenThread;
 
 #define GT_DEFAULT_STACK_SIZE (64 * 1024)
 
 typedef void (*GreenThreadFn)(void* arg);
+typedef int (*GreenThreadWaitRegistrar)(struct VM* vm, struct GreenThread* gt, void* arg);
 
 enum GreenThreadState {
     READY,
@@ -35,7 +38,9 @@ struct Worker* gt_current_worker(void);
 int gt_current_worker_id(void);
 void gt_run_on_worker(struct Worker* worker, struct GreenThread* gt);
 int gt_spawn(GreenThreadFn fn, void* arg);
+void gt_mark_ready(struct GreenThread* gt);
 void gt_yield(void);
+int gt_yield_and_wait(GreenThreadWaitRegistrar registrar, void* arg);
 void gt_sleep_ms(int milliseconds);
 int gt_wait_readable(int fd);
 ssize_t gt_read(int fd, void* buffer, size_t size);

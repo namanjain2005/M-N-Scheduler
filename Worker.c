@@ -160,6 +160,7 @@ void* worker_main(void* arg){
             atomic_fetch_sub(&worker->vm->activeThreadCount, 1);
             gt_destroy(gt);
         } else if (gt->state == READY) {
+            gt_mark_ready(gt);
             if (worker_enqueue(worker, gt) != 0) {
                 fprintf(stderr, "worker %d run queue is full while rescheduling gt %d\n",
                     worker->id,

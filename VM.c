@@ -42,13 +42,25 @@ static void wakeThread(struct VM* vm, struct GreenThread* gt){
         return;
     }
 
-    gt->state = READY;
-    if (enqueueRunQueue(&vm->globalQueue, gt) != 0) {
+    if (vm_enqueue_ready_thread(vm, gt) != 0) {
         fprintf(stderr, "global run queue is full while waking gt %d\n", gt->id);
         gt->state = DONE;
         atomic_fetch_sub(&vm->activeThreadCount, 1);
         gt_destroy(gt);
     }
+}
+
+int vm_enqueue_ready_thread(struct VM* vm, struct GreenThread* gt){
+    if (vm == NULL || gt == NULL) {
+        return -1;
+    }
+
+    gt_mark_ready(gt);
+    if (enqueueRunQueue(&vm->globalQueue, gt) != 0) {
+        return -1;
+    }
+
+    return 0;
 }
 
 int vm_init(struct VM* vm, int workerCount){
@@ -229,7 +241,7 @@ void vm_poll_events(struct VM* vm){
         return;
     }
 
-    int readyCount = poll(pollFds, (nfds_t)pollCount, 0);
+    int readyCount = poll(pollFds, (nfds_t)pollCount, 0);//use epoll uses red black tree
     if (readyCount <= 0) {
         return;
     }

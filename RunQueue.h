@@ -9,7 +9,7 @@
 #define MAX_QUEUE_SIZE 512
 
 struct RunQueue{
-    //TODO :This would may be some sort of priority queue in future
+    // TODO : implement chase-lev deque read about it then implement
     pthread_mutex_t lock;
     uint32_t head;
     uint32_t tail;

@@ -30,6 +30,16 @@ static void gt_thread_trampoline(uintptr_t arg_ptr){
     abort();
 }
 
+static int gt_register_sleep_waiter(struct VM* vm, struct GreenThread* gt, void* arg){
+    int milliseconds = *(int*)arg;
+    return vm_register_sleep(vm, gt, milliseconds);
+}
+
+static int gt_register_readable_waiter(struct VM* vm, struct GreenThread* gt, void* arg){
+    int fd = *(int*)arg;
+    return vm_register_readable(vm, gt, fd);
+}
+
 struct GreenThread* gt_create(int id, GreenThreadFn fn, void* arg){
     struct GreenThread* gt = malloc(sizeof(struct GreenThread));
     if(!gt){
@@ -87,6 +97,12 @@ int gt_current_thread_id(void){
 }
 
 
+void gt_mark_ready(struct GreenThread* gt){
+    if (gt != NULL) {
+        gt->state = READY;
+    }
+}
+
 int gt_spawn( GreenThreadFn fn,void* arg){
     struct Worker* worker =gt_current_worker();
 
@@ -105,39 +121,45 @@ void gt_yield(){
     if(!gt){
         return;
     }
-    gt->state = READY;
+    gt_mark_ready(gt);
     swapcontext(&gt->context, &worker->scheduler_context);
 }
 
-void gt_sleep_ms(int milliseconds){
+int gt_yield_and_wait(GreenThreadWaitRegistrar registrar, void* arg){
     struct Worker* worker = gt_current_worker();
-    if(!worker || !worker_get_current_thread(worker)){
-        return;
+    if(!worker){
+        return -1;
     }
+
+    struct GreenThread* gt = worker_get_current_thread(worker);
+    if(!gt){
+        return -1;
+    }
+
+    if (registrar != NULL && registrar(worker->vm, gt, arg) != 0) {
+        return -1;
+    }
+
+    gt->state = WAITING;
+    swapcontext(&gt->context, &worker->scheduler_context);
+    return 0;
+}
+
+void gt_sleep_ms(int milliseconds){
     if (milliseconds < 0) {
         milliseconds = 0;
     }
 
-    struct GreenThread* gt = worker_get_current_thread(worker);
-    if (vm_register_sleep(worker->vm, gt, milliseconds) != 0) {
+    if (gt_yield_and_wait(gt_register_sleep_waiter, &milliseconds) != 0) {
         gt_yield();
-        return;
     }
-    swapcontext(&gt->context, &worker->scheduler_context);
 }
 
 int gt_wait_readable(int fd){
-    struct Worker* worker = gt_current_worker();
-    if(!worker || !worker_get_current_thread(worker)){
+    int fd_arg = fd;
+    if (gt_yield_and_wait(gt_register_readable_waiter, &fd_arg) != 0) {
         return -1;
     }
-
-    struct GreenThread* gt = worker_get_current_thread(worker);
-    if (vm_register_readable(worker->vm, gt, fd) != 0) {
-        return -1;
-    }
-
-    swapcontext(&gt->context, &worker->scheduler_context);
     return 0;
 }
 
@@ -159,7 +181,6 @@ ssize_t gt_read(int fd, void* buffer, size_t size){
             }
             continue;
         }
-
         return -1;
     }
 }

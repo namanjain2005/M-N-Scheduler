@@ -98,7 +98,8 @@ static void parsePagePart(void* arg){
 static void fetchPage(void* arg){
     struct FetchJob* job = arg;
     char payload[160];
-
+    // this is the function that my system provides 
+    //for reading tha can be yielded
     ssize_t bytesRead = gt_read(job->readFd, payload, sizeof(payload) - 1);
     if (bytesRead < 0) {
         fprintf(stderr, "fetch %02d failed to read %s: %s\n",

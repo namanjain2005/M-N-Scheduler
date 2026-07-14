@@ -42,6 +42,7 @@ int vm_run(struct VM* vm);
 void vm_destroy(struct VM* vm);
 int vm_register_sleep(struct VM* vm, struct GreenThread* gt, int milliseconds);
 int vm_register_readable(struct VM* vm, struct GreenThread* gt, int fd);
+int vm_enqueue_ready_thread(struct VM* vm, struct GreenThread* gt);
 void vm_poll_events(struct VM* vm);
 
 #endif
