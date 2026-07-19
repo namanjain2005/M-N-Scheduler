@@ -1,3 +1,6 @@
+#if !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #if !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -5,9 +8,9 @@
 #include "VM.h"
 
 #include <errno.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/epoll.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -69,6 +72,12 @@ int vm_init(struct VM* vm, int workerCount){
     }
 
     vm->workerCount = workerCount;
+    vm->epollFd = epoll_create1(EPOLL_CLOEXEC);
+    if (vm->epollFd == -1) {
+        perror("epoll_create1");
+        return -1;
+    }
+
     atomic_init(&vm->nextThreadId, 1);
     atomic_init(&vm->nextSpawnWorker, 0);
     atomic_init(&vm->activeThreadCount, 0);
@@ -146,6 +155,11 @@ void vm_destroy(struct VM* vm){
         worker_destroy(&vm->workers[i]);
     }
 
+    if (vm->epollFd != -1) {
+        close(vm->epollFd);
+        vm->epollFd = -1;
+    }
+
     destroyRunQueue(&vm->globalQueue);
     pthread_mutex_destroy(&vm->eventLock);
 }
@@ -192,11 +206,33 @@ int vm_register_readable(struct VM* vm, struct GreenThread* gt, int fd){
 
     pthread_mutex_lock(&vm->eventLock);
     for (int i = 0; i < MAX_EVENT_WAITERS; i++) {
+        if (vm->fdWaiters[i].active && vm->fdWaiters[i].fd == fd) {
+            errno = EBUSY;
+            pthread_mutex_unlock(&vm->eventLock);
+            return -1;
+        }
+    }
+
+    for (int i = 0; i < MAX_EVENT_WAITERS; i++) {
         if (!vm->fdWaiters[i].active) {
             vm->fdWaiters[i].active = 1;
             vm->fdWaiters[i].fd = fd;
-            vm->fdWaiters[i].events = POLLIN;
+            vm->fdWaiters[i].events = EPOLLIN | EPOLLONESHOT;
             vm->fdWaiters[i].thread = gt;
+
+            struct epoll_event event;
+            event.events = (uint32_t)vm->fdWaiters[i].events;
+            event.data.u32 = (uint32_t)i;
+
+            if (epoll_ctl(vm->epollFd, EPOLL_CTL_ADD, fd, &event) != 0) {
+                vm->fdWaiters[i].active = 0;
+                vm->fdWaiters[i].fd = -1;
+                vm->fdWaiters[i].events = 0;
+                vm->fdWaiters[i].thread = NULL;
+                pthread_mutex_unlock(&vm->eventLock);
+                return -1;
+            }
+
             gt->state = WAITING;
             pthread_mutex_unlock(&vm->eventLock);
             return 0;
@@ -207,14 +243,11 @@ int vm_register_readable(struct VM* vm, struct GreenThread* gt, int fd){
     return -1;
 }
 
-void vm_poll_events(struct VM* vm){
+void vm_process_events(struct VM* vm){
     if (vm == NULL) {
         return;
     }
 
-    struct pollfd pollFds[MAX_EVENT_WAITERS];
-    int waiterIndexes[MAX_EVENT_WAITERS];
-    int pollCount = 0;
     unsigned long long now = nowMs();
 
     pthread_mutex_lock(&vm->eventLock);
@@ -226,42 +259,43 @@ void vm_poll_events(struct VM* vm){
             vm->timerWaiters[i].thread = NULL;
             wakeThread(vm, gt);
         }
-
-        if (vm->fdWaiters[i].active) {
-            pollFds[pollCount].fd = vm->fdWaiters[i].fd;
-            pollFds[pollCount].events = vm->fdWaiters[i].events;
-            pollFds[pollCount].revents = 0;
-            waiterIndexes[pollCount] = i;
-            pollCount++;
-        }
     }
     pthread_mutex_unlock(&vm->eventLock);
 
-    if (pollCount == 0) {
+    if (vm->epollFd == -1) {
         return;
     }
 
-    int readyCount = poll(pollFds, (nfds_t)pollCount, 0);//use epoll uses red black tree
+    struct epoll_event readyEvents[MAX_EVENT_WAITERS];
+    int readyCount = epoll_wait(vm->epollFd, readyEvents, MAX_EVENT_WAITERS, 0);
     if (readyCount <= 0) {
         return;
     }
 
     pthread_mutex_lock(&vm->eventLock);
-    for (int i = 0; i < pollCount; i++) {
-        if (pollFds[i].revents == 0) {
+    for (int i = 0; i < readyCount; i++) {
+        int waiterIndex = (int)readyEvents[i].data.u32;
+        if (waiterIndex < 0 || waiterIndex >= MAX_EVENT_WAITERS) {
             continue;
         }
 
-        int waiterIndex = waiterIndexes[i];
         if (!vm->fdWaiters[waiterIndex].active) {
             continue;
         }
 
         struct GreenThread* gt = vm->fdWaiters[waiterIndex].thread;
+        int fd = vm->fdWaiters[waiterIndex].fd;
         vm->fdWaiters[waiterIndex].active = 0;
         vm->fdWaiters[waiterIndex].fd = -1;
         vm->fdWaiters[waiterIndex].events = 0;
         vm->fdWaiters[waiterIndex].thread = NULL;
+
+        if (epoll_ctl(vm->epollFd, EPOLL_CTL_DEL, fd, NULL) != 0 &&
+            errno != EBADF &&
+            errno != ENOENT) {
+            perror("epoll_ctl DEL");
+        }
+
         wakeThread(vm, gt);
     }
     pthread_mutex_unlock(&vm->eventLock);

@@ -12,6 +12,9 @@ struct GreenThread;
 #define GT_DEFAULT_STACK_SIZE (64 * 1024)
 
 typedef void (*GreenThreadFn)(void* arg);
+//okay this just to do strategy pattern if you see many ways to register wait but our main
+//loop should not be worried it would get that dependency injected in it will just do it 
+//and btw this how you do strategy/DI in c
 typedef int (*GreenThreadWaitRegistrar)(struct VM* vm, struct GreenThread* gt, void* arg);
 
 enum GreenThreadState {

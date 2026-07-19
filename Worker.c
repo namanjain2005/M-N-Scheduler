@@ -113,12 +113,12 @@ struct GreenThread* worker_find_runnable_thread(struct Worker* worker){
         return NULL;
     }
 
-    vm_poll_events(worker->vm);
+    vm_process_events(worker->vm);
     // okay his is interesting beacuse 
     //this should be not here i think 
-    //so it should may be more parallel without like this
-    //this is wierd it makes thread not wakeup when they should actually 
+    //so it should may be more parallel or at least later without like this 
     //this is not the greatest way to do it feels very weird
+    //this at least should always happen before globalrunqueue
 
     struct GreenThread* gt = worker_dequeue(worker);
     if (gt != NULL) {
@@ -149,7 +149,7 @@ void* worker_main(void* arg){
     while (atomic_load(&worker->vm->activeThreadCount) > 0) {
         struct GreenThread* gt = worker_find_runnable_thread(worker);
         if (gt == NULL) {
-            vm_poll_events(worker->vm);
+            vm_process_events(worker->vm);
             usleep(1000);
             continue;
         }

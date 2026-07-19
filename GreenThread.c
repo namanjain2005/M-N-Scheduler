@@ -112,7 +112,7 @@ int gt_spawn( GreenThreadFn fn,void* arg){
     return vm_spawn(worker->vm, fn, arg);
 }
 
-void gt_yield(){
+void gt_yield(){ 
     struct Worker* worker = gt_current_worker();
     if(!worker){
         return;
@@ -172,6 +172,8 @@ ssize_t gt_read(int fd, void* buffer, size_t size){
         }
 
         if (errno == EINTR) {
+            // i should read if more syscalls have this similar c global err
+            // this one is for interrupted sys call 
             continue;
         }
 
