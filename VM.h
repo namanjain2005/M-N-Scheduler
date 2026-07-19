@@ -21,12 +21,16 @@ struct FdWaiter {
     int active;
     int fd;
     int events;
+    int nextFree;
     struct GreenThread* thread;
 };
 
 struct VM {
     int workerCount;
     int epollFd;
+    int freeFdWaiterHead;
+    int* fdToWaiter;
+    int fdToWaiterSize;
     struct Worker workers[MAX_WORKERS];
     struct RunQueue globalQueue;
     pthread_mutex_t eventLock;
