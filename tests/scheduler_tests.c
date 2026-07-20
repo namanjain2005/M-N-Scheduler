@@ -1,0 +1,531 @@
+#if !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "VM.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#define ARRAY_LEN(xs) ((int)(sizeof(xs) / sizeof((xs)[0])))
+
+static int testsRun;
+static int testsFailed;
+static const char* currentTest;
+
+#define CHECK(condition) do { \
+    if (!(condition)) { \
+        printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition); \
+        testsFailed++; \
+    } \
+} while (0)
+
+#define CHECK_EQ_INT(actual, expected) do { \
+    int actualValue = (actual); \
+    int expectedValue = (expected); \
+    if (actualValue != expectedValue) { \
+        printf("FAIL %s:%d: %s == %d, expected %d\n", \
+            __FILE__, __LINE__, #actual, actualValue, expectedValue); \
+        testsFailed++; \
+    } \
+} while (0)
+
+#define RUN_TEST(fn) do { \
+    currentTest = #fn; \
+    testsRun++; \
+    printf("RUN  %s\n", currentTest); \
+    fn(); \
+} while (0)
+
+static void noopThread(void* arg){
+    (void)arg;
+}
+
+static int setNonBlocking(int fd){
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags == -1) {
+        return -1;
+    }
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static int makePipe(int fds[2]){
+    if (pipe(fds) != 0) {
+        return -1;
+    }
+
+    if (setNonBlocking(fds[0]) != 0 || setNonBlocking(fds[1]) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+
+    return 0;
+}
+
+static void sleepOneMillisecond(void){
+    struct timespec delay;
+
+    delay.tv_sec = 0;
+    delay.tv_nsec = 1000000L;
+    nanosleep(&delay, NULL);
+}
+
+static int countFreeFdWaiters(const struct VM* vm){
+    bool seen[MAX_EVENT_WAITERS] = { false };
+    int count = 0;
+    int index = vm->freeFdWaiterHead;
+
+    while (index != -1) {
+        if (index < 0 || index >= MAX_EVENT_WAITERS || seen[index]) {
+            return -1;
+        }
+
+        seen[index] = true;
+        count++;
+        index = vm->fdWaiters[index].nextFree;
+    }
+
+    return count;
+}
+
+static int activeFdWaiterCount(const struct VM* vm){
+    int count = 0;
+
+    for (int i = 0; i < MAX_EVENT_WAITERS; i++) {
+        if (vm->fdWaiters[i].active) {
+            count++;
+        }
+    }
+
+    return count;
+}
+
+static struct GreenThread* pollReadyThread(struct VM* vm){
+    struct GreenThread* gt = NULL;
+
+    for (int i = 0; i < 20 && gt == NULL; i++) {
+        vm_process_events(vm);
+        gt = dequeueRunQueue(&vm->globalQueue);
+        if (gt == NULL) {
+            sleepOneMillisecond();
+        }
+    }
+
+    return gt;
+}
+
+static void test_vm_init_sets_up_fd_waiter_free_list(void){
+    struct VM vm;
+
+    CHECK_EQ_INT(vm_init(NULL, 1), -1);
+    CHECK_EQ_INT(vm_init(&vm, 0), -1);
+    CHECK_EQ_INT(vm_init(&vm, MAX_WORKERS + 1), -1);
+
+    CHECK_EQ_INT(vm_init(&vm, 1), 0);
+    CHECK(vm.epollFd >= 0);
+    CHECK_EQ_INT(vm.fdToWaiterSize, 0);
+    CHECK(vm.fdToWaiter == NULL);
+    CHECK_EQ_INT(countFreeFdWaiters(&vm), MAX_EVENT_WAITERS);
+    CHECK_EQ_INT(activeFdWaiterCount(&vm), 0);
+    vm_destroy(&vm);
+}
+
+static void test_register_readable_rejects_duplicate_and_wakes_once(void){
+    struct VM vm;
+    int fds[2] = { -1, -1 };
+    struct GreenThread* waiter = NULL;
+    struct GreenThread* duplicate = NULL;
+    struct GreenThread* ready = NULL;
+
+    CHECK_EQ_INT(vm_init(&vm, 1), 0);
+    CHECK_EQ_INT(makePipe(fds), 0);
+    waiter = gt_create(1, noopThread, NULL);
+    duplicate = gt_create(2, noopThread, NULL);
+    CHECK(waiter != NULL);
+    CHECK(duplicate != NULL);
+
+    CHECK_EQ_INT(vm_register_readable(&vm, waiter, fds[0]), 0);
+    CHECK(fds[0] < vm.fdToWaiterSize);
+    CHECK(vm.fdToWaiter[fds[0]] >= 0);
+    CHECK_EQ_INT(activeFdWaiterCount(&vm), 1);
+    CHECK_EQ_INT(countFreeFdWaiters(&vm), MAX_EVENT_WAITERS - 1);
+
+    errno = 0;
+    CHECK_EQ_INT(vm_register_readable(&vm, duplicate, fds[0]), -1);
+    CHECK_EQ_INT(errno, EBUSY);
+    CHECK_EQ_INT(duplicate->state, READY);
+    CHECK_EQ_INT(activeFdWaiterCount(&vm), 1);
+
+    CHECK_EQ_INT((int)write(fds[1], "x", 1), 1);
+    ready = pollReadyThread(&vm);
+    CHECK(ready == waiter);
+    CHECK_EQ_INT(waiter->state, READY);
+    CHECK_EQ_INT(vm.fdToWaiter[fds[0]], -1);
+    CHECK_EQ_INT(activeFdWaiterCount(&vm), 0);
+    CHECK_EQ_INT(countFreeFdWaiters(&vm), MAX_EVENT_WAITERS);
+
+    if (ready != NULL) {
+        gt_destroy(ready);
+        waiter = NULL;
+    }
+    gt_destroy(waiter);
+    gt_destroy(duplicate);
+    close(fds[0]);
+    close(fds[1]);
+    vm_destroy(&vm);
+}
+
+static void test_fd_waiter_table_grows_for_large_fd(void){
+    struct VM vm;
+    int fds[2] = { -1, -1 };
+    int highFd = -1;
+    struct GreenThread* waiter = NULL;
+
+    CHECK_EQ_INT(vm_init(&vm, 1), 0);
+    CHECK_EQ_INT(makePipe(fds), 0);
+    highFd = fcntl(fds[0], F_DUPFD_CLOEXEC, 300);
+    CHECK(highFd >= 300);
+
+    waiter = gt_create(3, noopThread, NULL);
+    CHECK(waiter != NULL);
+    CHECK_EQ_INT(vm_register_readable(&vm, waiter, highFd), 0);
+    CHECK(highFd < vm.fdToWaiterSize);
+    CHECK(vm.fdToWaiter[highFd] >= 0);
+    CHECK(vm.fdWaiters[vm.fdToWaiter[highFd]].fd == highFd);
+
+    vm_destroy(&vm);
+    gt_destroy(waiter);
+    close(highFd);
+    close(fds[0]);
+    close(fds[1]);
+}
+
+static void test_fd_waiter_capacity_and_slot_reuse(void){
+    struct VM vm;
+    int readFds[MAX_EVENT_WAITERS];
+    int writeFds[MAX_EVENT_WAITERS];
+    struct GreenThread* waiters[MAX_EVENT_WAITERS];
+    int extraFds[2] = { -1, -1 };
+    struct GreenThread* extraWaiter = NULL;
+    struct GreenThread* ready = NULL;
+
+    for (int i = 0; i < MAX_EVENT_WAITERS; i++) {
+        readFds[i] = -1;
+        writeFds[i] = -1;
+        waiters[i] = NULL;
+    }
+
+    CHECK_EQ_INT(vm_init(&vm, 1), 0);
+
+    for (int i = 0; i < MAX_EVENT_WAITERS; i++) {
+        int fds[2] = { -1, -1 };
+        CHECK_EQ_INT(makePipe(fds), 0);
+        readFds[i] = fds[0];
+        writeFds[i] = fds[1];
+
+        waiters[i] = gt_create(1000 + i, noopThread, NULL);
+        CHECK(waiters[i] != NULL);
+        CHECK_EQ_INT(vm_register_readable(&vm, waiters[i], readFds[i]), 0);
+    }
+
+    CHECK_EQ_INT(activeFdWaiterCount(&vm), MAX_EVENT_WAITERS);
+    CHECK_EQ_INT(countFreeFdWaiters(&vm), 0);
+
+    CHECK_EQ_INT(makePipe(extraFds), 0);
+    extraWaiter = gt_create(5000, noopThread, NULL);
+    CHECK(extraWaiter != NULL);
+    errno = 0;
+    CHECK_EQ_INT(vm_register_readable(&vm, extraWaiter, extraFds[0]), -1);
+    CHECK_EQ_INT(errno, ENOSPC);
+
+    CHECK_EQ_INT((int)write(writeFds[0], "r", 1), 1);
+    ready = pollReadyThread(&vm);
+    CHECK(ready == waiters[0]);
+    if (ready != NULL) {
+        gt_destroy(ready);
+        waiters[0] = NULL;
+    }
+
+    CHECK_EQ_INT(activeFdWaiterCount(&vm), MAX_EVENT_WAITERS - 1);
+    CHECK_EQ_INT(countFreeFdWaiters(&vm), 1);
+    CHECK_EQ_INT(vm_register_readable(&vm, extraWaiter, extraFds[0]), 0);
+    CHECK_EQ_INT(activeFdWaiterCount(&vm), MAX_EVENT_WAITERS);
+    CHECK_EQ_INT(countFreeFdWaiters(&vm), 0);
+    extraWaiter = NULL;
+
+    vm_destroy(&vm);
+
+    for (int i = 0; i < MAX_EVENT_WAITERS; i++) {
+        gt_destroy(waiters[i]);
+        if (readFds[i] != -1) {
+            close(readFds[i]);
+        }
+        if (writeFds[i] != -1) {
+            close(writeFds[i]);
+        }
+    }
+    gt_destroy(extraWaiter);
+    close(extraFds[0]);
+    close(extraFds[1]);
+}
+
+struct IntegrationState {
+    int readFd;
+    int writeFd;
+    char readBuffer[64];
+    ssize_t readBytes;
+    atomic_int readerStarted;
+    atomic_int readerDone;
+    atomic_int writerDone;
+    atomic_int sleeperDone;
+    atomic_int spawnDone;
+    atomic_int childSteps;
+};
+
+static void integrationChild(void* arg){
+    struct IntegrationState* state = arg;
+    atomic_fetch_add(&state->childSteps, 1);
+    gt_yield();
+    atomic_fetch_add(&state->childSteps, 1);
+}
+
+static void integrationSpawner(void* arg){
+    struct IntegrationState* state = arg;
+    if (gt_spawn(integrationChild, state) > 0) {
+        atomic_fetch_add(&state->spawnDone, 1);
+    }
+    gt_sleep_ms(1);
+}
+
+static void integrationSleeper(void* arg){
+    struct IntegrationState* state = arg;
+    gt_sleep_ms(1);
+    atomic_fetch_add(&state->sleeperDone, 1);
+}
+
+static void integrationWriter(void* arg){
+    struct IntegrationState* state = arg;
+    const char* message = "epoll works";
+
+    gt_sleep_ms(5);
+    if (write(state->writeFd, message, strlen(message)) == (ssize_t)strlen(message)) {
+        atomic_fetch_add(&state->writerDone, 1);
+    }
+    close(state->writeFd);
+    state->writeFd = -1;
+}
+
+static void integrationReader(void* arg){
+    struct IntegrationState* state = arg;
+
+    atomic_fetch_add(&state->readerStarted, 1);
+    state->readBytes = gt_read(state->readFd,
+        state->readBuffer,
+        sizeof(state->readBuffer) - 1);
+    if (state->readBytes >= 0) {
+        state->readBuffer[state->readBytes] = '\0';
+        atomic_fetch_add(&state->readerDone, 1);
+    }
+    close(state->readFd);
+    state->readFd = -1;
+}
+
+static void test_vm_run_integrates_sleep_read_spawn_and_yield(void){
+    struct VM vm;
+    struct IntegrationState state;
+    int fds[2] = { -1, -1 };
+
+    memset(&state, 0, sizeof(state));
+    state.readBytes = -1;
+
+    CHECK_EQ_INT(makePipe(fds), 0);
+    state.readFd = fds[0];
+    state.writeFd = fds[1];
+
+    CHECK_EQ_INT(vm_init(&vm, 2), 0);
+    CHECK(vm_spawn(&vm, integrationReader, &state) > 0);
+    CHECK(vm_spawn(&vm, integrationWriter, &state) > 0);
+    CHECK(vm_spawn(&vm, integrationSleeper, &state) > 0);
+    CHECK(vm_spawn(&vm, integrationSpawner, &state) > 0);
+    CHECK_EQ_INT(vm_run(&vm), 0);
+    vm_destroy(&vm);
+
+    CHECK_EQ_INT(atomic_load(&state.readerStarted), 1);
+    CHECK_EQ_INT(atomic_load(&state.readerDone), 1);
+    CHECK_EQ_INT(atomic_load(&state.writerDone), 1);
+    CHECK_EQ_INT(atomic_load(&state.sleeperDone), 1);
+    CHECK_EQ_INT(atomic_load(&state.spawnDone), 1);
+    CHECK_EQ_INT(atomic_load(&state.childSteps), 2);
+    CHECK_EQ_INT((int)state.readBytes, (int)strlen("epoll works"));
+    CHECK_EQ_INT(strcmp(state.readBuffer, "epoll works"), 0);
+
+    if (state.readFd != -1) {
+        close(state.readFd);
+    }
+    if (state.writeFd != -1) {
+        close(state.writeFd);
+    }
+}
+
+#define MANY_PIPE_WAITS 64
+#define COMPARISON_TASKS 32
+#define COMPARISON_SWITCHES_PER_TASK 25
+
+struct PipeWaitJob {
+    int readFd;
+    int writeFd;
+    char expected;
+    atomic_int* sent;
+    atomic_int* received;
+};
+
+static void pipeWaitWriter(void* arg){
+    struct PipeWaitJob* job = arg;
+
+    gt_sleep_ms(1 + (job->expected % 5));
+    if (write(job->writeFd, &job->expected, 1) == 1) {
+        atomic_fetch_add(job->sent, 1);
+    }
+    close(job->writeFd);
+    job->writeFd = -1;
+}
+
+static void pipeWaitReader(void* arg){
+    struct PipeWaitJob* job = arg;
+    char value = '\0';
+
+    if (gt_read(job->readFd, &value, 1) == 1 && value == job->expected) {
+        atomic_fetch_add(job->received, 1);
+    }
+    close(job->readFd);
+    job->readFd = -1;
+}
+
+static void test_vm_run_handles_many_simultaneous_fd_waits(void){
+    struct VM vm;
+    struct PipeWaitJob jobs[MANY_PIPE_WAITS];
+    atomic_int sent;
+    atomic_int received;
+
+    atomic_init(&sent, 0);
+    atomic_init(&received, 0);
+
+    for (int i = 0; i < MANY_PIPE_WAITS; i++) {
+        int fds[2] = { -1, -1 };
+        CHECK_EQ_INT(makePipe(fds), 0);
+        jobs[i].readFd = fds[0];
+        jobs[i].writeFd = fds[1];
+        jobs[i].expected = (char)('A' + (i % 26));
+        jobs[i].sent = &sent;
+        jobs[i].received = &received;
+    }
+
+    CHECK_EQ_INT(vm_init(&vm, MAX_WORKERS), 0);
+    for (int i = 0; i < MANY_PIPE_WAITS; i++) {
+        CHECK(vm_spawn(&vm, pipeWaitReader, &jobs[i]) > 0);
+        CHECK(vm_spawn(&vm, pipeWaitWriter, &jobs[i]) > 0);
+    }
+
+    CHECK_EQ_INT(vm_run(&vm), 0);
+    vm_destroy(&vm);
+
+    CHECK_EQ_INT(atomic_load(&sent), MANY_PIPE_WAITS);
+    CHECK_EQ_INT(atomic_load(&received), MANY_PIPE_WAITS);
+
+    for (int i = 0; i < MANY_PIPE_WAITS; i++) {
+        if (jobs[i].readFd != -1) {
+            close(jobs[i].readFd);
+        }
+        if (jobs[i].writeFd != -1) {
+            close(jobs[i].writeFd);
+        }
+    }
+}
+
+struct ComparisonWork {
+    int switchesPerTask;
+    atomic_int* completedSteps;
+};
+
+static void greenComparisonTask(void* arg){
+    struct ComparisonWork* work = arg;
+
+    for (int i = 0; i < work->switchesPerTask; i++) {
+        atomic_fetch_add(work->completedSteps, 1);
+        gt_yield();
+    }
+}
+
+static void* pthreadComparisonTask(void* arg){
+    struct ComparisonWork* work = arg;
+
+    for (int i = 0; i < work->switchesPerTask; i++) {
+        atomic_fetch_add(work->completedSteps, 1);
+        sched_yield();
+    }
+
+    return NULL;
+}
+
+static void test_green_and_pthread_workloads_do_the_same_work(void){
+    struct VM vm;
+    pthread_t threads[COMPARISON_TASKS];
+    struct ComparisonWork greenWork;
+    struct ComparisonWork pthreadWork;
+    atomic_int greenSteps;
+    atomic_int pthreadSteps;
+    int expectedSteps = COMPARISON_TASKS * COMPARISON_SWITCHES_PER_TASK;
+
+    atomic_init(&greenSteps, 0);
+    atomic_init(&pthreadSteps, 0);
+
+    greenWork.switchesPerTask = COMPARISON_SWITCHES_PER_TASK;
+    greenWork.completedSteps = &greenSteps;
+    pthreadWork.switchesPerTask = COMPARISON_SWITCHES_PER_TASK;
+    pthreadWork.completedSteps = &pthreadSteps;
+
+    CHECK_EQ_INT(vm_init(&vm, MAX_WORKERS), 0);
+    for (int i = 0; i < COMPARISON_TASKS; i++) {
+        CHECK(vm_spawn(&vm, greenComparisonTask, &greenWork) > 0);
+    }
+    CHECK_EQ_INT(vm_run(&vm), 0);
+    vm_destroy(&vm);
+
+    for (int i = 0; i < COMPARISON_TASKS; i++) {
+        CHECK_EQ_INT(pthread_create(&threads[i], NULL, pthreadComparisonTask, &pthreadWork), 0);
+    }
+    for (int i = 0; i < COMPARISON_TASKS; i++) {
+        CHECK_EQ_INT(pthread_join(threads[i], NULL), 0);
+    }
+
+    CHECK_EQ_INT(atomic_load(&greenSteps), expectedSteps);
+    CHECK_EQ_INT(atomic_load(&pthreadSteps), expectedSteps);
+    CHECK_EQ_INT(atomic_load(&greenSteps), atomic_load(&pthreadSteps));
+}
+
+int main(void){
+    RUN_TEST(test_vm_init_sets_up_fd_waiter_free_list);
+    RUN_TEST(test_register_readable_rejects_duplicate_and_wakes_once);
+    RUN_TEST(test_fd_waiter_table_grows_for_large_fd);
+    RUN_TEST(test_fd_waiter_capacity_and_slot_reuse);
+    RUN_TEST(test_vm_run_integrates_sleep_read_spawn_and_yield);
+    RUN_TEST(test_vm_run_handles_many_simultaneous_fd_waits);
+    RUN_TEST(test_green_and_pthread_workloads_do_the_same_work);
+
+    if (testsFailed == 0) {
+        printf("PASS %d tests\n", testsRun);
+        return 0;
+    }
+
+    printf("FAIL %d checks across %d tests\n", testsFailed, testsRun);
+    return 1;
+}

@@ -21,7 +21,9 @@ struct FdWaiter {
     int active;
     int fd;
     int events;
-    int nextFree;
+    int nextFree;//list more like stack 
+    //but we dont care we just want free slot give me any 
+    //i dont need to worry about fairness of selection slot
     struct GreenThread* thread;
 };
 
