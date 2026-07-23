@@ -11,7 +11,7 @@ struct GreenThread;
 struct Worker {
     int id;
     struct VM* vm;
-    struct RunQueue run_queue;
+    struct RunQueue* run_queue;
     pthread_t os_thread;
     ucontext_t scheduler_context;
     struct GreenThread* current_thread;
@@ -21,7 +21,7 @@ void worker_init(struct Worker* worker, struct VM* vm, int id);
 void worker_destroy(struct Worker* worker);
 struct Worker* worker_get_current(void);
 int worker_get_current_id(void);
-struct RunQueue* worker_run_queue(struct Worker* worker);
+struct RunQueue* get_worker_run_queue(struct Worker* worker);
 int worker_enqueue(struct Worker* worker, struct GreenThread* gt);
 struct GreenThread* worker_dequeue(struct Worker* worker);
 void worker_set_current_thread(struct Worker* worker, struct GreenThread* gt);

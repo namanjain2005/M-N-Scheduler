@@ -114,7 +114,7 @@ static struct GreenThread* pollReadyThread(struct VM* vm){
 
     for (int i = 0; i < 20 && gt == NULL; i++) {
         vm_process_events(vm);
-        gt = dequeueRunQueue(&vm->globalQueue);
+        gt = stealRunQueue(&vm->globalQueue);
         if (gt == NULL) {
             sleepOneMillisecond();
         }
@@ -476,6 +476,39 @@ static void* pthreadComparisonTask(void* arg){
     return NULL;
 }
 
+static void test_run_queue_supports_chase_lev_push_pop_and_steal(void){
+    struct RunQueue queue;
+    struct GreenThread* first = gt_create(1, noopThread, NULL);
+    struct GreenThread* second = gt_create(2, noopThread, NULL);
+    struct GreenThread* third = gt_create(3, noopThread, NULL);
+    struct GreenThread* popped = NULL;
+    struct GreenThread* stolen = NULL;
+
+    CHECK(first != NULL);
+    CHECK(second != NULL);
+    CHECK(third != NULL);
+
+    initRunQueue(&queue, 256);
+    CHECK_EQ_INT(enqueueRunQueue(&queue, first), 0);
+    CHECK_EQ_INT(enqueueRunQueue(&queue, second), 0);
+    CHECK_EQ_INT(enqueueRunQueue(&queue, third), 0);
+
+    popped = dequeueRunQueue(&queue);
+    CHECK(popped == third);
+
+    stolen = stealRunQueue(&queue);
+    CHECK(stolen == first);
+
+    popped = dequeueRunQueue(&queue);
+    CHECK(popped == second);
+    CHECK(isRunQueueEmpty(&queue));
+
+    destroyRunQueue(&queue);
+    gt_destroy(first);
+    gt_destroy(second);
+    gt_destroy(third);
+}
+
 static void test_green_and_pthread_workloads_do_the_same_work(void){
     struct VM vm;
     pthread_t threads[COMPARISON_TASKS];
@@ -519,6 +552,7 @@ int main(void){
     RUN_TEST(test_fd_waiter_capacity_and_slot_reuse);
     RUN_TEST(test_vm_run_integrates_sleep_read_spawn_and_yield);
     RUN_TEST(test_vm_run_handles_many_simultaneous_fd_waits);
+    RUN_TEST(test_run_queue_supports_chase_lev_push_pop_and_steal);
     RUN_TEST(test_green_and_pthread_workloads_do_the_same_work);
 
     if (testsFailed == 0) {

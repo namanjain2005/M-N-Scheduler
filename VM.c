@@ -115,7 +115,7 @@ int vm_enqueue_ready_thread(struct VM* vm, struct GreenThread* gt){
     }
 
     gt_mark_ready(gt);
-    if (enqueueRunQueue(&vm->globalQueue, gt) != 0) {
+    if (enqueueRunQueueWithRetry(&vm->globalQueue, gt, RUN_QUEUE_ENQUEUE_RETRIES) != 0) {
         return -1;
     }
 
@@ -140,7 +140,7 @@ int vm_init(struct VM* vm, int workerCount){
     atomic_init(&vm->nextThreadId, 1);
     atomic_init(&vm->nextSpawnWorker, 0);
     atomic_init(&vm->activeThreadCount, 0);
-    initRunQueue(&vm->globalQueue);
+    initRunQueue(&vm->globalQueue, MAX_QUEUE_SIZE);
     pthread_mutex_init(&vm->eventLock, NULL);
 
     for (int i = 0; i < MAX_EVENT_WAITERS; i++) {
@@ -176,7 +176,9 @@ int vm_spawn(struct VM* vm, GreenThreadFn fn, void* arg){
 
     atomic_fetch_add(&vm->activeThreadCount, 1);
 
-    int enqueueResult = enqueueRunQueue(worker_choose_spawn_queue(vm), gt);
+    int enqueueResult = enqueueRunQueueWithRetry(worker_choose_spawn_queue(vm),
+        gt,
+        RUN_QUEUE_ENQUEUE_RETRIES);
     if (enqueueResult != 0) {
         atomic_fetch_sub(&vm->activeThreadCount, 1);
         gt_destroy(gt);

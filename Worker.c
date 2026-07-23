@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#define MAX_QUEUE_SIZE 512
 
 static _Thread_local struct Worker* current_worker;
 
@@ -15,25 +16,30 @@ void worker_init(struct Worker* worker, struct VM* vm, int id){
     worker->id = id;
     worker->vm = vm;
     worker->current_thread = NULL;
-    initRunQueue(&worker->run_queue);
+    worker->run_queue = aligned_alloc(RUN_QUEUE_CACHE_LINE_SIZE, sizeof(struct RunQueue));
+    if (worker->run_queue != NULL) {
+        initRunQueue(worker->run_queue, MAX_QUEUE_SIZE);
+    }
 }
 
 void worker_destroy(struct Worker* worker){
     if (worker == NULL) {
         return;
     }
-    destroyRunQueue(&worker->run_queue);
+    destroyRunQueue(worker->run_queue);
+    free(worker->run_queue);
+    worker->run_queue = NULL;
 }
 
-struct RunQueue* worker_run_queue(struct Worker* worker){
+struct RunQueue* get_worker_run_queue(struct Worker* worker){
     if (worker == NULL) {
         return NULL;
     }
-    return &worker->run_queue;
+    return worker->run_queue;
 }
 
 int worker_enqueue(struct Worker* worker, struct GreenThread* gt){
-    struct RunQueue* queue = worker_run_queue(worker);
+    struct RunQueue* queue = get_worker_run_queue(worker);
     if (queue == NULL || gt == NULL) { 
         // do you need to check this should enqueueRunQueue not check it ?? 
         //same for dequeue
@@ -44,7 +50,7 @@ int worker_enqueue(struct Worker* worker, struct GreenThread* gt){
 }
 
 struct GreenThread* worker_dequeue(struct Worker* worker){
-    struct RunQueue* queue = worker_run_queue(worker);
+    struct RunQueue* queue = get_worker_run_queue(worker);
     if (queue == NULL) {
         return NULL;
     }
@@ -100,7 +106,7 @@ static struct GreenThread* worker_steal_from_other(struct Worker* worker){
 
     for (int offset = 1; offset < vm->workerCount; offset++) {
         int victim_index = (worker->id + offset) % vm->workerCount;
-        struct GreenThread* stolen = worker_dequeue(&vm->workers[victim_index]);
+        struct GreenThread* stolen = stealRunQueue(vm->workers[victim_index].run_queue);
         if (stolen != NULL) {
             return stolen;
         }
@@ -125,7 +131,7 @@ struct GreenThread* worker_find_runnable_thread(struct Worker* worker){
         return gt;
     }
 
-    gt = dequeueRunQueue(&worker->vm->globalQueue);
+    gt = stealRunQueue(&worker->vm->globalQueue);
     if (gt != NULL) {
         return gt;
     }
@@ -136,11 +142,11 @@ struct GreenThread* worker_find_runnable_thread(struct Worker* worker){
 struct RunQueue* worker_choose_spawn_queue(struct VM* vm){
     struct Worker* current = worker_get_current();
     if (current != NULL && current->vm == vm) {
-        return worker_run_queue(current);
+        return get_worker_run_queue(current);
     }
 
     int worker_index = atomic_fetch_add(&vm->nextSpawnWorker, 1) % vm->workerCount;
-    return worker_run_queue(&vm->workers[worker_index]);
+    return get_worker_run_queue(&vm->workers[worker_index]);
 }
 
 void* worker_main(void* arg){
@@ -161,8 +167,10 @@ void* worker_main(void* arg){
             gt_destroy(gt);
         } else if (gt->state == READY) {
             gt_mark_ready(gt);
-            if (worker_enqueue(worker, gt) != 0) {
-                fprintf(stderr, "worker %d run queue is full while rescheduling gt %d\n",
+
+            if (enqueueRunQueueWithRetry(worker->run_queue, gt, RUN_QUEUE_ENQUEUE_RETRIES) != 0 &&
+                    vm_enqueue_ready_thread(worker->vm, gt) != 0) {
+                fprintf(stderr, "worker %d run queues are full while rescheduling gt %d\n",
                     worker->id,
                     gt->id);
                 atomic_fetch_sub(&worker->vm->activeThreadCount, 1);
