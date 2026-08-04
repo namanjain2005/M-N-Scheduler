@@ -184,6 +184,58 @@ static void test_register_readable_rejects_duplicate_and_wakes_once(void){
     vm_destroy(&vm);
 }
 
+static void test_register_sleep_uses_fd_waiters_and_wakes_once(void){
+    struct VM vm;
+    struct GreenThread* waiter = NULL;
+    struct GreenThread* ready = NULL;
+
+    CHECK_EQ_INT(vm_init(&vm, 1), 0);
+    waiter = gt_create(4, noopThread, NULL);
+    CHECK(waiter != NULL);
+
+    CHECK_EQ_INT(vm_register_sleep(&vm, waiter, 2), 0);
+    CHECK_EQ_INT(waiter->state, WAITING);
+    CHECK_EQ_INT(activeFdWaiterCount(&vm), 1);
+    CHECK_EQ_INT(countFreeFdWaiters(&vm), MAX_EVENT_WAITERS - 1);
+
+    ready = pollReadyThread(&vm);
+    CHECK(ready == waiter);
+    CHECK_EQ_INT(waiter->state, READY);
+    CHECK_EQ_INT(activeFdWaiterCount(&vm), 0);
+    CHECK_EQ_INT(countFreeFdWaiters(&vm), MAX_EVENT_WAITERS);
+
+    vm_process_events(&vm);
+    CHECK(stealRunQueue(&vm.globalQueue) == NULL);
+
+    gt_destroy(ready);
+    vm_destroy(&vm);
+}
+
+static void test_register_sleep_accepts_zero_and_negative_delay(void){
+    struct VM vm;
+    struct GreenThread* zeroWaiter = NULL;
+    struct GreenThread* negativeWaiter = NULL;
+    struct GreenThread* ready = NULL;
+
+    CHECK_EQ_INT(vm_init(&vm, 1), 0);
+    zeroWaiter = gt_create(5, noopThread, NULL);
+    negativeWaiter = gt_create(6, noopThread, NULL);
+    CHECK(zeroWaiter != NULL);
+    CHECK(negativeWaiter != NULL);
+
+    CHECK_EQ_INT(vm_register_sleep(&vm, zeroWaiter, 0), 0);
+    ready = pollReadyThread(&vm);
+    CHECK(ready == zeroWaiter);
+    gt_destroy(ready);
+
+    CHECK_EQ_INT(vm_register_sleep(&vm, negativeWaiter, -1), 0);
+    ready = pollReadyThread(&vm);
+    CHECK(ready == negativeWaiter);
+    gt_destroy(ready);
+
+    vm_destroy(&vm);
+}
+
 static void test_fd_waiter_table_grows_for_large_fd(void){
     struct VM vm;
     int fds[2] = { -1, -1 };
@@ -548,6 +600,8 @@ static void test_green_and_pthread_workloads_do_the_same_work(void){
 int main(void){
     RUN_TEST(test_vm_init_sets_up_fd_waiter_free_list);
     RUN_TEST(test_register_readable_rejects_duplicate_and_wakes_once);
+    RUN_TEST(test_register_sleep_uses_fd_waiters_and_wakes_once);
+    RUN_TEST(test_register_sleep_accepts_zero_and_negative_delay);
     RUN_TEST(test_fd_waiter_table_grows_for_large_fd);
     RUN_TEST(test_fd_waiter_capacity_and_slot_reuse);
     RUN_TEST(test_vm_run_integrates_sleep_read_spawn_and_yield);

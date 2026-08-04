@@ -2,6 +2,7 @@
 #define GREEN_THREAD_H
 
 #include <stddef.h>
+#include <stdatomic.h>
 #include <sys/types.h>
 #include <ucontext.h>
 
@@ -27,6 +28,7 @@ enum GreenThreadState {
 struct GreenThread {
     int id;
     enum GreenThreadState state;
+    atomic_int queued;
     // struct GreenThread* next; i am using array then do i need this ? 
     void* stack; // stack mem
     size_t stack_size;

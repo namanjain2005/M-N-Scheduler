@@ -5,22 +5,19 @@
 #include "Worker.h"
 #include <stdatomic.h>
 #include <pthread.h>
+#include <stdint.h>
 
 #define MAX_WORKERS 4 // 4 worker threads for now; make this dynamic later.
 #define MAX_EVENT_WAITERS 256
 
 struct VM;
 
-struct TimerWaiter {
-    int active;
-    unsigned long long deadlineMs;
-    struct GreenThread* thread;
-};
-
 struct FdWaiter {
     int active;
     int fd;
     int events;
+    int ownsFd;
+    uint32_t generation;
     int nextFree;//list more like stack 
     //but we dont care we just want free slot give me any 
     //i dont need to worry about fairness of selection slot
@@ -36,7 +33,7 @@ struct VM {
     struct Worker workers[MAX_WORKERS];
     struct RunQueue globalQueue;
     pthread_mutex_t eventLock;
-    struct TimerWaiter timerWaiters[MAX_EVENT_WAITERS];
+    pthread_mutex_t queueLock;
     struct FdWaiter fdWaiters[MAX_EVENT_WAITERS];
     atomic_int nextThreadId;
     atomic_int nextSpawnWorker;

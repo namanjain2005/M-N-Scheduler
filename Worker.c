@@ -126,17 +126,27 @@ struct GreenThread* worker_find_runnable_thread(struct Worker* worker){
     //this is not the greatest way to do it feels very weird
     //this at least should always happen before globalrunqueue
 
+    pthread_mutex_lock(&worker->vm->queueLock);
     struct GreenThread* gt = worker_dequeue(worker);
     if (gt != NULL) {
+        atomic_store(&gt->queued, 0);
+        pthread_mutex_unlock(&worker->vm->queueLock);
         return gt;
     }
 
     gt = stealRunQueue(&worker->vm->globalQueue);
     if (gt != NULL) {
+        atomic_store(&gt->queued, 0);
+        pthread_mutex_unlock(&worker->vm->queueLock);
         return gt;
     }
 
-    return worker_steal_from_other(worker);
+    gt = worker_steal_from_other(worker);
+    if (gt != NULL) {
+        atomic_store(&gt->queued, 0);
+    }
+    pthread_mutex_unlock(&worker->vm->queueLock);
+    return gt;
 }
 
 struct RunQueue* worker_choose_spawn_queue(struct VM* vm){
@@ -168,7 +178,18 @@ void* worker_main(void* arg){
         } else if (gt->state == READY) {
             gt_mark_ready(gt);
 
-            if (enqueueRunQueueWithRetry(worker->run_queue, gt, RUN_QUEUE_ENQUEUE_RETRIES) != 0 &&
+            pthread_mutex_lock(&worker->vm->queueLock);
+            int expectedQueued = 0;
+            int localEnqueueResult = -1;
+            if (atomic_compare_exchange_strong(&gt->queued, &expectedQueued, 1)) {
+                localEnqueueResult = enqueueRunQueueWithRetry(
+                    worker->run_queue, gt, RUN_QUEUE_ENQUEUE_RETRIES);
+                if (localEnqueueResult != 0) {
+                    atomic_store(&gt->queued, 0);
+                }
+            }
+            pthread_mutex_unlock(&worker->vm->queueLock);
+            if (localEnqueueResult != 0 &&
                     vm_enqueue_ready_thread(worker->vm, gt) != 0) {
                 fprintf(stderr, "worker %d run queues are full while rescheduling gt %d\n",
                     worker->id,
