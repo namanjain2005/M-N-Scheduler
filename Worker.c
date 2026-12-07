@@ -148,7 +148,7 @@ struct GreenThread* worker_find_runnable_thread(struct Worker* worker){
         return gt;
     }
 
-    gt = stealRunQueue(&worker->vm->globalQueue);
+    gt = vm_dequeue_global_locked(worker->vm);
     if (gt != NULL) {
         atomic_store(&gt->queued, 0);
         pthread_mutex_unlock(&worker->vm->queueLock);
@@ -191,27 +191,13 @@ void* worker_main(void* arg){
             atomic_fetch_sub(&worker->vm->activeThreadCount, 1);
             gt_destroy(gt);
         } else if (state == READY) {
-            gt_mark_ready(gt);
-
             pthread_mutex_lock(&worker->vm->queueLock);
             int expectedQueued = 0;
-            int localEnqueueResult = -1;
-            if (atomic_compare_exchange_strong(&gt->queued, &expectedQueued, 1)) {
-                localEnqueueResult = enqueueRunQueueWithRetry(
-                    worker->run_queue, gt, RUN_QUEUE_ENQUEUE_RETRIES);
-                if (localEnqueueResult != 0) {
-                    atomic_store(&gt->queued, 0);
-                }
+            if (atomic_compare_exchange_strong(&gt->queued, &expectedQueued, 1) &&
+                worker_enqueue(worker, gt) != 0) {
+                vm_enqueue_global_locked(worker->vm, gt);
             }
             pthread_mutex_unlock(&worker->vm->queueLock);
-            if (localEnqueueResult != 0 &&
-                    vm_enqueue_ready_thread(worker->vm, gt) != 0) {
-                fprintf(stderr, "worker %d run queues are full while rescheduling gt %d\n",
-                    worker->id,
-                    gt->id);
-                atomic_fetch_sub(&worker->vm->activeThreadCount, 1);
-                gt_destroy(gt);
-            }
         }
     }
 

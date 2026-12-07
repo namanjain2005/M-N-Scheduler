@@ -410,6 +410,74 @@ static void test_readiness_before_park_is_deferred_until_context_is_saved(void){
     close(fds[1]);
 }
 
+enum { EXTRA_READY_TASKS = 88 };
+
+struct ReadyQueueLoad {
+    int readFd;
+    int completedWaits;
+    int completedYield;
+};
+
+static void waitDuringQueueLoad(void* arg){
+    struct ReadyQueueLoad* load = arg;
+    int result = gt_wait_readable(load->readFd);
+    CHECK_EQ_INT(result, 0);
+    if (result == 0) {
+        load->completedWaits++;
+    }
+}
+
+static void yieldWithFullQueues(void* arg){
+    struct ReadyQueueLoad* load = arg;
+    for (int i = 0; i < MAX_QUEUE_SIZE; i++) {
+        CHECK(gt_spawn(noopThread, NULL) > 0);
+    }
+    gt_yield();
+    load->completedYield++;
+}
+
+static void spawnMoreReadyWaiters(void* arg){
+    CHECK(gt_spawn(yieldWithFullQueues, arg) > 0);
+    for (int i = 0; i < EXTRA_READY_TASKS + 1; i++) {
+        CHECK(gt_spawn(waitDuringQueueLoad, arg) > 0);
+    }
+}
+
+static void spawnReadyWaiters(void* arg){
+    // The owner runs this continuation after the first batch has parked.
+    CHECK(gt_spawn(spawnMoreReadyWaiters, arg) > 0);
+    for (int i = 0; i < MAX_QUEUE_SIZE - 1; i++) {
+        CHECK(gt_spawn(waitDuringQueueLoad, arg) > 0);
+    }
+}
+
+static void test_full_run_queues_preserve_woken_and_yielded_tasks(void){
+    int fds[2];
+    int result = makePipe(fds);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        return;
+    }
+
+    struct VM vm;
+    result = vm_init(&vm, 1);
+    CHECK_EQ_INT(result, 0);
+    if (result == 0) {
+        ssize_t bytesWritten = write(fds[1], "x", 1);
+        CHECK_EQ_INT(bytesWritten, 1);
+        if (bytesWritten == 1) {
+            struct ReadyQueueLoad load = { .readFd = fds[0] };
+            CHECK(vm_spawn(&vm, spawnReadyWaiters, &load) > 0);
+            CHECK_EQ_INT(vm_run(&vm), 0);
+            CHECK_EQ_INT(load.completedWaits, MAX_QUEUE_SIZE + EXTRA_READY_TASKS);
+            CHECK_EQ_INT(load.completedYield, 1);
+        }
+        vm_destroy(&vm);
+    }
+    close(fds[0]);
+    close(fds[1]);
+}
+
 struct IntegrationState {
     int readFd;
     int writeFd;
@@ -685,6 +753,7 @@ int main(void){
     RUN_TEST(test_fd_waiter_table_grows_for_large_fd);
     RUN_TEST(test_fd_waiter_capacity_and_slot_reuse);
     RUN_TEST(test_readiness_before_park_is_deferred_until_context_is_saved);
+    RUN_TEST(test_full_run_queues_preserve_woken_and_yielded_tasks);
     RUN_TEST(test_vm_run_integrates_sleep_read_spawn_and_yield);
     RUN_TEST(test_vm_run_handles_many_simultaneous_fd_waits);
     RUN_TEST(test_run_queue_supports_chase_lev_push_pop_and_steal);

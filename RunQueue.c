@@ -2,7 +2,6 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <stddef.h>
-#include <sched.h>
 
 _Static_assert(offsetof(struct RunQueue, bottom) - offsetof(struct RunQueue, top) >=
     RUN_QUEUE_CACHE_LINE_SIZE,
@@ -54,21 +53,6 @@ int enqueueRunQueue(struct RunQueue* rq, struct GreenThread* gt){
     atomic_thread_fence(memory_order_release);//publish item before we say we can steal
     atomic_store_explicit(&rq->bottom.value,bottom + 1,memory_order_relaxed);
     return 0;
-}
-
-int enqueueRunQueueWithRetry(struct RunQueue* rq, struct GreenThread* gt, int maxAttempts){
-    if (maxAttempts <= 0) {
-        maxAttempts = 1;
-    }
-
-    for (int attempt = 0; attempt < maxAttempts; attempt++) {
-        if (enqueueRunQueue(rq, gt) == 0) {
-            return 0;
-        }
-        sched_yield();
-    }
-
-    return -1;
 }
 
 struct GreenThread* dequeueRunQueue(struct RunQueue* rq){

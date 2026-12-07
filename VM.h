@@ -38,6 +38,8 @@ struct VM {
     atomic_int nextThreadId;
     atomic_int nextSpawnWorker;
     atomic_int activeThreadCount;
+    struct GreenThread* overflowHead;
+    struct GreenThread* overflowTail;
 };
 
 int vm_init(struct VM* vm, int workerCount);
@@ -48,6 +50,9 @@ void vm_destroy(struct VM* vm);
 int vm_register_sleep(struct VM* vm, struct GreenThread* gt, int milliseconds);
 int vm_register_readable(struct VM* vm, struct GreenThread* gt, int fd);
 int vm_enqueue_ready_thread(struct VM* vm, struct GreenThread* gt);
+// Hold queueLock when using these operations while workers are running.
+void vm_enqueue_global_locked(struct VM* vm, struct GreenThread* gt);
+struct GreenThread* vm_dequeue_global_locked(struct VM* vm);
 void vm_complete_park(struct VM* vm, struct GreenThread* gt);
 void vm_process_events(struct VM* vm);
 

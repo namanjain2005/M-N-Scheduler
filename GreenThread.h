@@ -29,7 +29,7 @@ struct GreenThread {
     enum GreenThreadState state;
     atomic_int queued;
     atomic_bool parkHandoff;
-    // struct GreenThread* next; i am using array then do i need this ? 
+    struct GreenThread* overflowNext;
     void* stack; // stack mem
     size_t stack_size;
     GreenThreadFn fn;

@@ -71,27 +71,34 @@ static void releaseFdWaiterLocked(struct VM *vm, int index) {
   vm->freeFdWaiterHead = index;
 }
 
-static int enqueueReadyThread(struct VM *vm, struct GreenThread *gt) {
-  if (gt == NULL) {
-    return -1;
+void vm_enqueue_global_locked(struct VM *vm, struct GreenThread *gt) {
+  // Once overflow starts, append new arrivals behind the existing backlog.
+  if (vm->overflowHead == NULL && enqueueRunQueue(&vm->globalQueue, gt) == 0) {
+    return;
   }
 
-  int expectedQueued = 0;
-  if (!atomic_compare_exchange_strong(&gt->queued, &expectedQueued, 1)) {
-    return 0;
+  gt->overflowNext = NULL;
+  if (vm->overflowTail == NULL) {
+    vm->overflowHead = gt;
+  } else {
+    vm->overflowTail->overflowNext = gt;
+  }
+  vm->overflowTail = gt;
+}
+
+struct GreenThread *vm_dequeue_global_locked(struct VM *vm) {
+  struct GreenThread *gt = stealRunQueue(&vm->globalQueue);
+  if (gt != NULL || vm->overflowHead == NULL) {
+    return gt;
   }
 
-  gt_mark_ready(gt);
-  pthread_mutex_lock(&vm->queueLock);
-  if (enqueueRunQueueWithRetry(&vm->globalQueue, gt,
-                               RUN_QUEUE_ENQUEUE_RETRIES) != 0) {
-    atomic_store(&gt->queued, 0);
-    pthread_mutex_unlock(&vm->queueLock);
-    return -1;
+  gt = vm->overflowHead;
+  vm->overflowHead = gt->overflowNext;
+  if (vm->overflowHead == NULL) {
+    vm->overflowTail = NULL;
   }
-  pthread_mutex_unlock(&vm->queueLock);
-
-  return 0;
+  gt->overflowNext = NULL;
+  return gt;
 }
 
 void vm_complete_park(struct VM *vm, struct GreenThread *gt) {
@@ -101,12 +108,7 @@ void vm_complete_park(struct VM *vm, struct GreenThread *gt) {
     return;
   }
 
-  if (enqueueReadyThread(vm, gt) != 0) {
-    fprintf(stderr, "global run queue is full while waking gt %d\n", gt->id);
-    gt->state = DONE;
-    atomic_fetch_sub(&vm->activeThreadCount, 1);
-    gt_destroy(gt);
-  }
+  vm_enqueue_ready_thread(vm, gt);
 }
 
 int vm_enqueue_ready_thread(struct VM *vm, struct GreenThread *gt) {
@@ -114,10 +116,14 @@ int vm_enqueue_ready_thread(struct VM *vm, struct GreenThread *gt) {
     return -1;
   }
 
-  pthread_mutex_lock(&vm->eventLock);
-  int result = enqueueReadyThread(vm, gt);
-  pthread_mutex_unlock(&vm->eventLock);
-  return result;
+  pthread_mutex_lock(&vm->queueLock);
+  int expectedQueued = 0;
+  if (atomic_compare_exchange_strong(&gt->queued, &expectedQueued, 1)) {
+    gt_mark_ready(gt);
+    vm_enqueue_global_locked(vm, gt);
+  }
+  pthread_mutex_unlock(&vm->queueLock);
+  return 0;
 }
 
 int vm_init(struct VM *vm, int workerCount) {
@@ -129,6 +135,8 @@ int vm_init(struct VM *vm, int workerCount) {
   vm->freeFdWaiterHead = 0;
   vm->fdToWaiter = NULL;
   vm->fdToWaiterSize = 0;
+  vm->overflowHead = NULL;
+  vm->overflowTail = NULL;
   vm->epollFd = epoll_create1(EPOLL_CLOEXEC);
   if (vm->epollFd == -1) {
     perror("epoll_create1");
@@ -175,11 +183,7 @@ int vm_spawn(struct VM *vm, GreenThreadFn fn, void *arg) {
 
   pthread_mutex_lock(&vm->queueLock);
   atomic_store(&gt->queued, 1);
-  int enqueueResult = enqueueRunQueueWithRetry(worker_choose_spawn_queue(vm),
-                                               gt, RUN_QUEUE_ENQUEUE_RETRIES);
-  if (enqueueResult != 0) {
-    atomic_store(&gt->queued, 0);
-  }
+  int enqueueResult = enqueueRunQueue(worker_choose_spawn_queue(vm), gt);
   pthread_mutex_unlock(&vm->queueLock);
   if (enqueueResult != 0) {
     atomic_fetch_sub(&vm->activeThreadCount, 1);
@@ -239,6 +243,11 @@ void vm_destroy(struct VM *vm) {
   vm->fdToWaiterSize = 0;
   vm->freeFdWaiterHead = -1;
 
+  struct GreenThread *ready;
+  while (vm->globalQueue.buffer != NULL &&
+         (ready = vm_dequeue_global_locked(vm)) != NULL) {
+    gt_destroy(ready);
+  }
   destroyRunQueue(&vm->globalQueue);
   pthread_mutex_destroy(&vm->queueLock);
   pthread_mutex_destroy(&vm->eventLock);

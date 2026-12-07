@@ -8,7 +8,6 @@
 #include <stdint.h>
 
 #define MAX_QUEUE_SIZE 512
-#define RUN_QUEUE_ENQUEUE_RETRIES 8
 #define RUN_QUEUE_CACHE_LINE_SIZE 64
 
 struct CacheAlignedAtomic {
@@ -29,7 +28,6 @@ int initRunQueue(struct RunQueue* rq, size_t capacity);
 void destroyRunQueue(struct RunQueue* rq);
 int isRunQueueEmpty(struct RunQueue* rq);
 int enqueueRunQueue(struct RunQueue* rq, struct GreenThread* gt);
-int enqueueRunQueueWithRetry(struct RunQueue* rq, struct GreenThread* gt, int maxAttempts);
 struct GreenThread* dequeueRunQueue(struct RunQueue* rq);
 struct GreenThread* stealRunQueue(struct RunQueue* rq);
 
