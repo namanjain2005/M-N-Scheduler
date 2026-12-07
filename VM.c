@@ -304,6 +304,8 @@ void vm_destroy(struct VM *vm) {
     }
     if (waiter->thread->vmOwned) {
       gt_destroy(waiter->thread);
+    } else {
+      waiter->thread->waiterIndex = -1;
     }
   }
 
@@ -326,15 +328,76 @@ void vm_destroy(struct VM *vm) {
   pthread_mutex_destroy(&vm->eventLock);
 }
 
+static struct epoll_event fdWaiterEvent(const struct FdWaiter *waiter, int index) {
+  return (struct epoll_event){
+      .events = (uint32_t)waiter->events,
+      .data.u64 = ((uint64_t)waiter->generation << 32) | (uint32_t)index,
+  };
+}
+
+static int registerFdWaiterLocked(struct VM *vm, struct GreenThread *gt, int fd,
+                                  bool ownsFd) {
+  if (ensureFdTableCapacity(vm, fd) != 0) {
+    return -1;
+  }
+  int index = allocateFdWaiterLocked(vm);
+  if (index == -1) {
+    errno = ENOSPC;
+    return -1;
+  }
+
+  struct FdWaiter *waiter = &vm->fdWaiters[index];
+  waiter->fd = fd;
+  waiter->events = EPOLLIN | EPOLLONESHOT;
+  waiter->ownsFd = ownsFd;
+  waiter->generation++;
+  struct epoll_event event = fdWaiterEvent(waiter, index);
+  if (epoll_ctl(vm->epollFd, EPOLL_CTL_ADD, fd, &event) != 0) {
+    releaseFdWaiterLocked(vm, index);
+    return -1;
+  }
+
+  waiter->active = 1;
+  waiter->thread = gt;
+  vm->fdToWaiter[fd] = index;
+  gt->waiterIndex = index;
+  gt->waitError = 0;
+  gt->state = WAITING;
+  return 0;
+}
+
+static bool fdRegistrationGone(int error) {
+  return error == EBADF || error == ENOENT || error == EPERM;
+}
+
+static struct GreenThread *detachFdWaiterLocked(struct VM *vm, int index,
+                                                bool removeFromEpoll, int error) {
+  struct FdWaiter *waiter = &vm->fdWaiters[index];
+  struct GreenThread *gt = waiter->thread;
+  int fd = waiter->fd;
+
+  if (removeFromEpoll && epoll_ctl(vm->epollFd, EPOLL_CTL_DEL, fd, NULL) != 0 &&
+      error == 0 && !waiter->ownsFd) {
+    error = fdRegistrationGone(errno) ? EBADF : errno;
+  }
+  if (waiter->ownsFd) {
+    close(fd);
+  }
+  if (vm->fdToWaiter[fd] == index) {
+    vm->fdToWaiter[fd] = -1;
+  }
+
+  gt->waiterIndex = -1;
+  gt->waitError = error;
+  releaseFdWaiterLocked(vm, index);
+  return gt;
+}
+
 int vm_register_sleep(struct VM *vm, struct GreenThread *gt, int milliseconds) {
-  if (vm == NULL || gt == NULL) {
+  if (vm == NULL || gt == NULL || gt->state == WAITING || gt->state == DONE) {
+    errno = EINVAL;
     return -1;
   }
-
-  if (gt->state == WAITING || gt->state == DONE) {
-    return -1;
-  }
-
   if (milliseconds < 0) {
     milliseconds = 0;
   }
@@ -343,170 +406,79 @@ int vm_register_sleep(struct VM *vm, struct GreenThread *gt, int milliseconds) {
   if (timerFd == -1) {
     return -1;
   }
-
-  struct itimerspec timer = {0};
-  timer.it_value.tv_sec = milliseconds / 1000;
-  timer.it_value.tv_nsec = milliseconds == 0
-                              ? 1L
-                              : (long)(milliseconds % 1000) * 1000000L;
+  struct itimerspec timer = {
+      .it_value = {
+          .tv_sec = milliseconds / 1000,
+          .tv_nsec = milliseconds == 0 ? 1L : (long)(milliseconds % 1000) * 1000000L,
+      },
+  };
   if (timerfd_settime(timerFd, 0, &timer, NULL) != 0) {
+    int error = errno;
     close(timerFd);
+    errno = error;
     return -1;
   }
 
   pthread_mutex_lock(&vm->eventLock);
-  if (ensureFdTableCapacity(vm, timerFd) != 0) {
-    pthread_mutex_unlock(&vm->eventLock);
-    close(timerFd);
-    return -1;
-  }
-
-  int waiterIndex = allocateFdWaiterLocked(vm);
-  if (waiterIndex == -1) {
-    errno = ENOSPC;
-    pthread_mutex_unlock(&vm->eventLock);
-    close(timerFd);
-    return -1;
-  }
-
-  vm->fdWaiters[waiterIndex].active = 1;
-  vm->fdWaiters[waiterIndex].fd = timerFd;
-  vm->fdWaiters[waiterIndex].events = EPOLLIN | EPOLLONESHOT;
-  vm->fdWaiters[waiterIndex].ownsFd = 1;
-  vm->fdWaiters[waiterIndex].generation++;
-  if (vm->fdWaiters[waiterIndex].generation == 0) {
-    vm->fdWaiters[waiterIndex].generation = 1;
-  }
-  vm->fdWaiters[waiterIndex].thread = gt;
-  vm->fdToWaiter[timerFd] = waiterIndex;
-
-  struct epoll_event event = {
-      .events = (uint32_t)vm->fdWaiters[waiterIndex].events,
-      .data.u64 = ((uint64_t)vm->fdWaiters[waiterIndex].generation << 32) |
-                  (uint32_t)waiterIndex,
-  };
-  if (epoll_ctl(vm->epollFd, EPOLL_CTL_ADD, timerFd, &event) != 0) {
-    vm->fdToWaiter[timerFd] = -1;
-    releaseFdWaiterLocked(vm, waiterIndex);
-    pthread_mutex_unlock(&vm->eventLock);
-    close(timerFd);
-    return -1;
-  }
-
-  gt->state = WAITING;
+  int result = registerFdWaiterLocked(vm, gt, timerFd, true);
+  int error = errno;
   pthread_mutex_unlock(&vm->eventLock);
-  return 0;
+  if (result != 0) {
+    close(timerFd);
+    errno = error;
+  }
+  return result;
 }
 
 int vm_register_readable(struct VM *vm, struct GreenThread *gt, int fd) {
-  if (vm == NULL || gt == NULL || fd < 0) {
+  if (fd < 0) {
+    errno = EBADF;
     return -1;
   }
-
-  if (gt->state == WAITING || gt->state == DONE) {
+  if (vm == NULL || gt == NULL || gt->state == WAITING || gt->state == DONE) {
+    errno = EINVAL;
     return -1;
   }
 
   pthread_mutex_lock(&vm->eventLock);
-
-  if (ensureFdTableCapacity(vm, fd) != 0) {
-    pthread_mutex_unlock(&vm->eventLock);
-    return -1;
-  }
-
-  if (vm->fdToWaiter[fd] != -1) {
+  int previous = fd < vm->fdToWaiterSize ? vm->fdToWaiter[fd] : -1;
+  int result = -1;
+  if (previous != -1) {
     errno = EBUSY;
-    pthread_mutex_unlock(&vm->eventLock);
-    return -1;
+  } else {
+    result = registerFdWaiterLocked(vm, gt, fd, false);
   }
-
-  int waiterIndex = allocateFdWaiterLocked(vm);
-  if (waiterIndex == -1) {
-    errno = ENOSPC;
-    pthread_mutex_unlock(&vm->eventLock);
-    return -1;
-  }
-
-  vm->fdWaiters[waiterIndex].active = 1;
-  vm->fdWaiters[waiterIndex].fd = fd;
-  vm->fdWaiters[waiterIndex].events = EPOLLIN | EPOLLONESHOT;
-  vm->fdWaiters[waiterIndex].ownsFd = 0;
-  vm->fdWaiters[waiterIndex].generation++;
-  if (vm->fdWaiters[waiterIndex].generation == 0) {
-    vm->fdWaiters[waiterIndex].generation = 1;
-  }
-  vm->fdWaiters[waiterIndex].thread = gt;
-  vm->fdToWaiter[fd] = waiterIndex;
-
-  struct epoll_event event;
-  event.events = (uint32_t)vm->fdWaiters[waiterIndex].events;
-  event.data.u64 = ((uint64_t)vm->fdWaiters[waiterIndex].generation << 32) |
-                   (uint32_t)waiterIndex;
-
-  if (epoll_ctl(vm->epollFd, EPOLL_CTL_ADD, fd, &event) != 0) {
-    vm->fdToWaiter[fd] = -1;
-    releaseFdWaiterLocked(vm, waiterIndex);
-    pthread_mutex_unlock(&vm->eventLock);
-    return -1;
-  }
-
-  gt->state = WAITING;
   pthread_mutex_unlock(&vm->eventLock);
+  return result;
+}
 
-  return 0;
+void vm_abort_park(struct VM *vm, struct GreenThread *gt) {
+  pthread_mutex_lock(&vm->eventLock);
+  if (gt->waiterIndex != -1) {
+    detachFdWaiterLocked(vm, gt->waiterIndex, true, 0);
+  }
+  // Readiness may have arrived, but this context was never saved.
+  atomic_store_explicit(&gt->parkHandoff, true, memory_order_relaxed);
+  gt->state = RUNNING;
+  pthread_mutex_unlock(&vm->eventLock);
 }
 
 void vm_process_events(struct VM *vm) {
-  if (vm == NULL) {
-    return;
-  }
-
-  if (vm->epollFd == -1) {
+  if (vm == NULL || vm->epollFd == -1) {
     return;
   }
 
   struct epoll_event readyEvents[MAX_EVENT_WAITERS];
   pthread_mutex_lock(&vm->eventLock);
   int readyCount = epoll_wait(vm->epollFd, readyEvents, MAX_EVENT_WAITERS, 0);
-  if (readyCount <= 0) {
-    pthread_mutex_unlock(&vm->eventLock);
-    return;
-  }
-
   for (int i = 0; i < readyCount; i++) {
-    int waiterIndex = (int)(readyEvents[i].data.u64 & UINT32_MAX);
+    uint32_t index = (uint32_t)readyEvents[i].data.u64;
     uint32_t generation = (uint32_t)(readyEvents[i].data.u64 >> 32);
-    if (waiterIndex < 0 || waiterIndex >= MAX_EVENT_WAITERS) {
+    if (index >= (uint32_t)MAX_EVENT_WAITERS || !vm->fdWaiters[index].active ||
+        vm->fdWaiters[index].generation != generation) {
       continue;
     }
-
-    if (!vm->fdWaiters[waiterIndex].active ||
-        vm->fdWaiters[waiterIndex].generation != generation) {
-      continue;
-    }
-
-    struct GreenThread *gt = vm->fdWaiters[waiterIndex].thread;
-    if (gt == NULL) {
-      continue;
-    }
-    int fd = vm->fdWaiters[waiterIndex].fd;
-    int ownsFd = vm->fdWaiters[waiterIndex].ownsFd;
-    if (fd >= 0 && fd < vm->fdToWaiterSize &&
-        vm->fdToWaiter[fd] == waiterIndex) {
-      vm->fdToWaiter[fd] = -1;
-    }
-
-    releaseFdWaiterLocked(vm, waiterIndex);
-
-    if (epoll_ctl(vm->epollFd, EPOLL_CTL_DEL, fd, NULL) != 0 &&
-        errno != EBADF && errno != ENOENT) {
-      perror("epoll_ctl DEL");
-    }
-
-    if (ownsFd) {
-      close(fd);
-    }
-
+    struct GreenThread *gt = detachFdWaiterLocked(vm, (int)index, true, 0);
     vm_complete_park(vm, gt);
   }
   pthread_mutex_unlock(&vm->eventLock);

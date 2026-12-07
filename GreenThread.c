@@ -55,6 +55,8 @@ struct GreenThread *gt_create(int id, GreenThreadFn fn, void *arg) {
   // A new, unscheduled thread has no running context to park.
   atomic_init(&gt->parkHandoff, true);
   gt->vmOwned = false;
+  gt->waiterIndex = -1;
+  gt->waitError = 0;
   gt->overflowNext = NULL;
   gt->stack_size = GT_DEFAULT_STACK_SIZE;
   gt->stack = malloc(gt->stack_size);
@@ -125,28 +127,44 @@ void gt_yield() {
     return;
   }
   gt_mark_ready(gt);
-  swapcontext(&gt->context, &worker->scheduler_context);
+  if (swapcontext(&gt->context, &worker->scheduler_context) == -1) {
+    gt->state = RUNNING;
+  }
 }
 
 int gt_yield_and_wait(GreenThreadWaitRegistrar registrar, void *arg) {
   struct Worker *worker = gt_current_worker();
   if (!worker) {
+    errno = EINVAL;
     return -1;
   }
 
   struct GreenThread *gt = worker_get_current_thread(worker);
   if (!gt) {
+    errno = EINVAL;
     return -1;
   }
 
+  gt->waitError = 0;
   atomic_store_explicit(&gt->parkHandoff, false, memory_order_relaxed);
   if (registrar != NULL && registrar(worker->vm, gt, arg) != 0) {
-    atomic_store_explicit(&gt->parkHandoff, true, memory_order_relaxed);
+    int error = errno;
+    vm_abort_park(worker->vm, gt);
+    errno = error;
     return -1;
   }
 
   gt->state = WAITING;
-  swapcontext(&gt->context, &worker->scheduler_context);
+  if (swapcontext(&gt->context, &worker->scheduler_context) == -1) {
+    int error = errno;
+    vm_abort_park(worker->vm, gt);
+    errno = error;
+    return -1;
+  }
+  if (gt->waitError != 0) {
+    errno = gt->waitError;
+    return -1;
+  }
   return 0;
 }
 
@@ -161,11 +179,7 @@ void gt_sleep_ms(int milliseconds) {
 }
 
 int gt_wait_readable(int fd) {
-  int fd_arg = fd;
-  if (gt_yield_and_wait(gt_register_readable_waiter, &fd_arg) != 0) {
-    return -1;
-  }
-  return 0;
+  return gt_yield_and_wait(gt_register_readable_waiter, &fd);
 }
 
 ssize_t gt_read(int fd, void *buffer, size_t size) {

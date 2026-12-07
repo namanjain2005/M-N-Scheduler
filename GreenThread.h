@@ -30,6 +30,8 @@ struct GreenThread {
     atomic_int queued;
     atomic_bool parkHandoff;
     bool vmOwned;
+    int waiterIndex;
+    int waitError;
     struct GreenThread* overflowNext;
     void* stack; // stack mem
     size_t stack_size;

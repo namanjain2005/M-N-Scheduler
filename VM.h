@@ -57,6 +57,7 @@ int vm_enqueue_ready_thread(struct VM* vm, struct GreenThread* gt);
 // Hold queueLock when using these operations while workers are running.
 void vm_enqueue_global_locked(struct VM* vm, struct GreenThread* gt);
 struct GreenThread* vm_dequeue_global_locked(struct VM* vm);
+void vm_abort_park(struct VM* vm, struct GreenThread* gt);
 void vm_complete_park(struct VM* vm, struct GreenThread* gt);
 void vm_process_events(struct VM* vm);
 
