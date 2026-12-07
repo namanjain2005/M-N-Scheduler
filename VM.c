@@ -216,7 +216,9 @@ int vm_spawn(struct VM *vm, GreenThreadFn fn, void *arg) {
 
   pthread_mutex_lock(&vm->queueLock);
   int error = 0;
-  if (enqueueRunQueue(worker_choose_spawn_queue(vm), gt) != 0) {
+  if (vm->runState == VM_STOPPING) {
+    error = ESHUTDOWN;
+  } else if (enqueueRunQueue(worker_choose_spawn_queue(vm), gt) != 0) {
     error = EAGAIN;
   } else {
     atomic_store_explicit(&gt->queued, 1, memory_order_relaxed);

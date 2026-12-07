@@ -190,6 +190,24 @@ struct RunQueue* worker_choose_spawn_queue(struct VM* vm){
     return get_worker_run_queue(&vm->workers[worker_index]);
 }
 
+static bool worker_should_run(struct VM* vm){
+    if (atomic_load_explicit(&vm->activeThreadCount, memory_order_relaxed) > 0 &&
+        atomic_load_explicit(&vm->runError, memory_order_relaxed) == 0) {
+        return true;
+    }
+
+    // Serialize the final idle check with submissions.
+    pthread_mutex_lock(&vm->queueLock);
+    bool ready = vm->runState == VM_RUNNING &&
+        atomic_load_explicit(&vm->activeThreadCount, memory_order_relaxed) > 0 &&
+        atomic_load_explicit(&vm->runError, memory_order_relaxed) == 0;
+    if (!ready) {
+        vm->runState = VM_STOPPING;
+    }
+    pthread_mutex_unlock(&vm->queueLock);
+    return ready;
+}
+
 void* worker_main(void* arg){
     struct Worker* worker = arg;
     struct VM* vm = worker->vm;
@@ -198,8 +216,7 @@ void* worker_main(void* arg){
     pthread_mutex_lock(&vm->queueLock);
     bool started = vm->runState == VM_RUNNING;
     pthread_mutex_unlock(&vm->queueLock);
-    while (started && atomic_load_explicit(&vm->activeThreadCount, memory_order_relaxed) > 0 &&
-           atomic_load_explicit(&vm->runError, memory_order_relaxed) == 0) {
+    while (started && worker_should_run(vm)) {
         struct GreenThread* gt = worker_find_runnable_thread(worker);
         if (gt == NULL) {
             vm_process_events(vm);

@@ -29,3 +29,9 @@ ssize_t gt_read(int fd, void* buffer, size_t size);
 
 `gt_read()` retries interrupted reads and parks the current green thread when a
 nonblocking fd returns `EAGAIN`/`EWOULDBLOCK`.
+
+`vm_spawn()` accepts work before a run and while the VM is active. A submission
+that races with shutdown returns `-1` with `errno == ESHUTDOWN` once the VM
+stops accepting work for that run. After `vm_run()` returns, submissions can
+prepare the next run. Call `vm_destroy()` once the run and submissions have
+finished.
