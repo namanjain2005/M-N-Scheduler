@@ -42,3 +42,44 @@ that races with shutdown returns `-1` with `errno == ESHUTDOWN` once the VM
 stops accepting work for that run. After `vm_run()` returns, submissions can
 prepare the next run. Call `vm_destroy()` once the run and submissions have
 finished.
+
+## Comparison with pthreads
+
+Measurements were taken at runtime commit `23bf278` on a Linux x86-64 machine
+with an Intel Core i3-3120M (two physical cores, four logical CPUs).
+These are median wall times from nine runs with GCC 16.2.1 and `-O2`.
+Timing includes worker startup, task execution, joins, and VM teardown.
+
+| Workload | Green threads, 4 workers | Pthread pool, 4 workers | One pthread per task |
+| --- | ---: | ---: | ---: |
+| 32 CPU-heavy jobs | 141.65 ms | 146.58 ms | 142.20 ms |
+| 256 tiny CPU jobs | 3.13 ms | 0.28 ms | 13.48 ms |
+| 192 independent 20 ms sleeps | 38.05 ms | 966.30 ms | 27.37 ms |
+
+The comparison used separate processes and matched work across implementations.
+Each CPU-heavy job ran six million xorshift64 iterations, and each tiny job ran
+128. The CPU results were checked across all runs. The pthread pool assigned
+jobs round-robin to four native workers. Both pthread variants used blocking
+`nanosleep()`, and every sleep was checked against its requested duration.
+
+- **CPU-heavy work scaled similarly.** With 1, 2, and 4 workers, elapsed times
+  were 467, 235, and 142 ms for green threads and 467, 234, and 147 ms for the
+  pthread pool. The two-worker runs used separate physical cores.
+- **A pthread pool was fastest for tiny jobs.** It reused four native workers
+  and ran each job directly. Green threads set up a stack and saved context
+  for each job.
+- **Parking let four workers overlap 192 sleeps.** Four blocking pthread
+  workers processed the sleeps in 48 waves. One pthread per task had the
+  shortest wall time, while green threads used about 9 ms of total CPU time
+  versus 20 ms. Peak virtual address space was 303 MiB for green threads and
+  1,539 MiB for one pthread per task. Peak resident memory was about 3.1 MiB
+  for both.
+- **Dedicated pthreads were faster at pipe handoffs.** For 1,000 checked
+  one-byte round trips with two physical cores available, two green workers
+  took 15.58 ms and two pthreads took 9.59 ms. The green tasks used
+  `gt_read()` on nonblocking pipes, and the pthreads used blocking `read()`.
+
+Linux preempts native pthreads. A green thread gives its worker back by
+yielding, parking through a runtime API, or returning. A blocking syscall
+inside a green thread occupies its OS worker, just as it occupies a worker
+in a pthread pool.
