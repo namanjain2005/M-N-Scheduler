@@ -555,6 +555,87 @@ static void test_local_child_runs_while_parent_yields(void){
     }
 }
 
+struct ReplaceFdTest {
+    int readFd;
+    int replacement;
+    bool managedClose;
+    int oldError;
+    int replacementResult;
+};
+
+static void waitOnOldFd(void* arg){
+    struct ReplaceFdTest* test = arg;
+    if (gt_wait_readable(test->readFd) == -1) {
+        test->oldError = errno;
+    }
+}
+
+static void closeAndReplaceFd(void* arg){
+    struct ReplaceFdTest* test = arg;
+    if (test->managedClose) {
+        CHECK_EQ_INT(gt_close(test->readFd), 0);
+    }
+    if (test->replacement >= 0) {
+        CHECK_EQ_INT(dup2(test->replacement, test->readFd), test->readFd);
+        test->replacementResult = gt_wait_readable(test->readFd);
+    } else {
+        CHECK_EQ_INT(close(test->readFd), 0);
+    }
+}
+
+static void test_close_and_fd_reuse_cancel_the_old_waiter(void){
+    int original[2];
+    int replacement[2];
+    int result = makePipe(original);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        return;
+    }
+    result = makePipe(replacement);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        close(original[0]);
+        close(original[1]);
+        return;
+    }
+    CHECK_EQ_INT(write(replacement[1], "x", 1), 1);
+
+    for (int i = 0; i < 3; i++) {
+        struct VM vm;
+        result = vm_init(&vm, 1);
+        CHECK_EQ_INT(result, 0);
+        if (result != 0) {
+            break;
+        }
+        // Keep the original open file description alive through each run.
+        int watched = dup(original[0]);
+        CHECK(watched >= 0);
+        if (watched < 0) {
+            vm_destroy(&vm);
+            break;
+        }
+        struct ReplaceFdTest test = {
+            .readFd = watched,
+            .replacement = i == 2 ? -1 : replacement[0],
+            .managedClose = i == 0,
+            .replacementResult = -1,
+        };
+        CHECK(vm_spawn(&vm, closeAndReplaceFd, &test) > 0);
+        CHECK(vm_spawn(&vm, waitOnOldFd, &test) > 0);
+        CHECK_EQ_INT(vm_run(&vm), 0);
+        CHECK_EQ_INT(test.oldError, EBADF);
+        if (test.replacement >= 0) {
+            CHECK_EQ_INT(test.replacementResult, 0);
+            close(watched);
+        }
+        vm_destroy(&vm);
+    }
+    close(original[0]);
+    close(original[1]);
+    close(replacement[0]);
+    close(replacement[1]);
+}
+
 struct IntegrationState {
     int readFd;
     int writeFd;
@@ -939,6 +1020,7 @@ int main(void){
     RUN_TEST(test_full_run_queues_preserve_woken_and_yielded_tasks);
     RUN_TEST(test_global_wakeup_runs_while_local_queue_stays_busy);
     RUN_TEST(test_local_child_runs_while_parent_yields);
+    RUN_TEST(test_close_and_fd_reuse_cancel_the_old_waiter);
     RUN_TEST(test_vm_run_integrates_sleep_read_spawn_and_yield);
     RUN_TEST(test_vm_run_handles_many_simultaneous_fd_waits);
     RUN_TEST(test_run_queue_supports_chase_lev_push_pop_and_steal);

@@ -25,10 +25,17 @@ are:
 void gt_sleep_ms(int milliseconds);
 int gt_wait_readable(int fd);
 ssize_t gt_read(int fd, void* buffer, size_t size);
+int gt_close(int fd);
 ```
 
 `gt_read()` retries interrupted reads and parks the current green thread when a
 nonblocking fd returns `EAGAIN`/`EWOULDBLOCK`.
+
+Use `gt_close()` inside a green thread or `vm_close_fd()` from an external
+thread to close a watched fd and immediately deliver `EBADF` to its waiter.
+The scheduler also checks for descriptors closed or replaced through raw
+system calls. Coordinate close with other users of the fd number if it can be
+reused before they finish.
 
 `vm_spawn()` accepts work before a run and while the VM is active. A submission
 that races with shutdown returns `-1` with `errno == ESHUTDOWN` once the VM

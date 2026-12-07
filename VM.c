@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <sys/epoll.h>
 #include <sys/timerfd.h>
+#include <time.h>
 #include <unistd.h>
 
 static int ensureFdTableCapacity(struct VM *vm, int fd) {
@@ -49,6 +50,7 @@ static int ensureFdTableCapacity(struct VM *vm, int fd) {
 static int allocateFdWaiterLocked(struct VM *vm) {
   int index = vm->freeFdWaiterHead;
   if (index == -1) {
+    errno = ENOSPC;
     return -1;
   }
 
@@ -136,6 +138,8 @@ int vm_init(struct VM *vm, int workerCount) {
   vm->freeFdWaiterHead = -1;
   vm->fdToWaiter = NULL;
   vm->fdToWaiterSize = 0;
+  vm->readableWaiterCount = 0;
+  vm->nextFdValidationNs = 0;
   vm->overflowHead = NULL;
   vm->overflowTail = NULL;
   vm->runState = VM_IDLE;
@@ -342,7 +346,6 @@ static int registerFdWaiterLocked(struct VM *vm, struct GreenThread *gt, int fd,
   }
   int index = allocateFdWaiterLocked(vm);
   if (index == -1) {
-    errno = ENOSPC;
     return -1;
   }
 
@@ -363,6 +366,9 @@ static int registerFdWaiterLocked(struct VM *vm, struct GreenThread *gt, int fd,
   gt->waiterIndex = index;
   gt->waitError = 0;
   gt->state = WAITING;
+  if (!ownsFd) {
+    vm->readableWaiterCount++;
+  }
   return 0;
 }
 
@@ -382,6 +388,8 @@ static struct GreenThread *detachFdWaiterLocked(struct VM *vm, int index,
   }
   if (waiter->ownsFd) {
     close(fd);
+  } else {
+    vm->readableWaiterCount--;
   }
   if (vm->fdToWaiter[fd] == index) {
     vm->fdToWaiter[fd] = -1;
@@ -391,6 +399,21 @@ static struct GreenThread *detachFdWaiterLocked(struct VM *vm, int index,
   gt->waitError = error;
   releaseFdWaiterLocked(vm, index);
   return gt;
+}
+
+static bool validateReadableWaiterLocked(struct VM *vm, int index) {
+  struct FdWaiter *waiter = &vm->fdWaiters[index];
+  struct epoll_event event = fdWaiterEvent(waiter, index);
+  if (epoll_ctl(vm->epollFd, EPOLL_CTL_MOD, waiter->fd, &event) == 0 ||
+      !fdRegistrationGone(errno)) {
+    return true;
+  }
+
+  // MOD uses both the fd number and its current open file description.
+  // A reused fd can have the same number but no matching registration.
+  struct GreenThread *gt = detachFdWaiterLocked(vm, index, false, EBADF);
+  vm_complete_park(vm, gt);
+  return false;
 }
 
 int vm_register_sleep(struct VM *vm, struct GreenThread *gt, int milliseconds) {
@@ -420,6 +443,12 @@ int vm_register_sleep(struct VM *vm, struct GreenThread *gt, int milliseconds) {
   }
 
   pthread_mutex_lock(&vm->eventLock);
+  // timerfd_create can reuse a number that a caller raw-closed while waiting.
+  int previous = timerFd < vm->fdToWaiterSize ? vm->fdToWaiter[timerFd] : -1;
+  if (previous != -1 && !vm->fdWaiters[previous].ownsFd) {
+    struct GreenThread *stale = detachFdWaiterLocked(vm, previous, false, EBADF);
+    vm_complete_park(vm, stale);
+  }
   int result = registerFdWaiterLocked(vm, gt, timerFd, true);
   int error = errno;
   pthread_mutex_unlock(&vm->eventLock);
@@ -443,8 +472,11 @@ int vm_register_readable(struct VM *vm, struct GreenThread *gt, int fd) {
   pthread_mutex_lock(&vm->eventLock);
   int previous = fd < vm->fdToWaiterSize ? vm->fdToWaiter[fd] : -1;
   int result = -1;
-  if (previous != -1) {
+  if (previous != -1 &&
+      (vm->fdWaiters[previous].ownsFd || validateReadableWaiterLocked(vm, previous))) {
     errno = EBUSY;
+  } else if (vm->readableWaiterCount >= MAX_EVENT_WAITERS) {
+    errno = ENOSPC;
   } else {
     result = registerFdWaiterLocked(vm, gt, fd, false);
   }
@@ -461,6 +493,59 @@ void vm_abort_park(struct VM *vm, struct GreenThread *gt) {
   atomic_store_explicit(&gt->parkHandoff, true, memory_order_relaxed);
   gt->state = RUNNING;
   pthread_mutex_unlock(&vm->eventLock);
+}
+
+int vm_close_fd(struct VM *vm, int fd) {
+  if (fd < 0) {
+    errno = EBADF;
+    return -1;
+  }
+  if (vm == NULL) {
+    errno = EINVAL;
+    return -1;
+  }
+
+  pthread_mutex_lock(&vm->eventLock);
+  int index = fd < vm->fdToWaiterSize ? vm->fdToWaiter[fd] : -1;
+  struct GreenThread *gt = NULL;
+  if (index != -1) {
+    if (vm->fdWaiters[index].ownsFd) {
+      pthread_mutex_unlock(&vm->eventLock);
+      errno = EBADF;
+      return -1;
+    }
+    gt = detachFdWaiterLocked(vm, index, true, EBADF);
+  }
+
+  int result = close(fd);
+  int error = errno;
+  if (gt != NULL) {
+    vm_complete_park(vm, gt);
+  }
+  pthread_mutex_unlock(&vm->eventLock);
+  errno = error;
+  return result;
+}
+
+static void validateClosedFdsLocked(struct VM *vm) {
+  if (vm->readableWaiterCount == 0) {
+    return;
+  }
+
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+    return;
+  }
+  uint64_t nowNs = (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+  if (nowNs < vm->nextFdValidationNs) {
+    return;
+  }
+  vm->nextFdValidationNs = nowNs + UINT64_C(100000000);
+  for (int i = 0; i < MAX_EVENT_WAITERS; i++) {
+    if (vm->fdWaiters[i].active && !vm->fdWaiters[i].ownsFd) {
+      validateReadableWaiterLocked(vm, i);
+    }
+  }
 }
 
 void vm_process_events(struct VM *vm) {
@@ -481,5 +566,6 @@ void vm_process_events(struct VM *vm) {
     struct GreenThread *gt = detachFdWaiterLocked(vm, (int)index, true, 0);
     vm_complete_park(vm, gt);
   }
+  validateClosedFdsLocked(vm);
   pthread_mutex_unlock(&vm->eventLock);
 }

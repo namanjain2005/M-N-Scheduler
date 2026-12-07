@@ -51,6 +51,7 @@ void gt_yield(void);
 int gt_yield_and_wait(GreenThreadWaitRegistrar registrar, void* arg);
 void gt_sleep_ms(int milliseconds);
 int gt_wait_readable(int fd);
+int gt_close(int fd);
 ssize_t gt_read(int fd, void* buffer, size_t size);
 int gt_current_thread_id(void);
 

@@ -39,6 +39,8 @@ struct VM {
     int liveWorkers;
     atomic_int runError;
     struct FdWaiter fdWaiters[MAX_EVENT_WAITERS];
+    int readableWaiterCount; // Protected by eventLock.
+    uint64_t nextFdValidationNs;
     atomic_int nextThreadId;
     atomic_int nextSpawnWorker;
     atomic_int activeThreadCount;
@@ -53,11 +55,12 @@ void vm_destroy(struct VM* vm);
 // Register an inactive context or call from its gt_yield_and_wait registrar.
 int vm_register_sleep(struct VM* vm, struct GreenThread* gt, int milliseconds);
 int vm_register_readable(struct VM* vm, struct GreenThread* gt, int fd);
+void vm_abort_park(struct VM* vm, struct GreenThread* gt);
+int vm_close_fd(struct VM* vm, int fd);
 int vm_enqueue_ready_thread(struct VM* vm, struct GreenThread* gt);
 // Hold queueLock when using these operations while workers are running.
 void vm_enqueue_global_locked(struct VM* vm, struct GreenThread* gt);
 struct GreenThread* vm_dequeue_global_locked(struct VM* vm);
-void vm_abort_park(struct VM* vm, struct GreenThread* gt);
 void vm_complete_park(struct VM* vm, struct GreenThread* gt);
 void vm_process_events(struct VM* vm);
 

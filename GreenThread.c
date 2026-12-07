@@ -182,6 +182,11 @@ int gt_wait_readable(int fd) {
   return gt_yield_and_wait(gt_register_readable_waiter, &fd);
 }
 
+int gt_close(int fd) {
+  struct Worker *worker = gt_current_worker();
+  return worker == NULL ? close(fd) : vm_close_fd(worker->vm, fd);
+}
+
 ssize_t gt_read(int fd, void *buffer, size_t size) {
   for (;;) {
     ssize_t bytesRead = read(fd, buffer, size);
