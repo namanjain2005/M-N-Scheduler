@@ -42,6 +42,7 @@ struct VM {
     int fdWaiterCapacity;
     int readableWaiterCount; // Protected by eventLock.
     uint64_t nextFdValidationNs;
+    atomic_int eventWaiterCount;
     atomic_int nextThreadId;
     atomic_int nextSpawnWorker;
     atomic_int activeThreadCount;

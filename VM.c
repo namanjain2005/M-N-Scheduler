@@ -166,6 +166,7 @@ int vm_init(struct VM *vm, int workerCount) {
   atomic_init(&vm->nextThreadId, 1);
   atomic_init(&vm->nextSpawnWorker, 0);
   atomic_init(&vm->activeThreadCount, 0);
+  atomic_init(&vm->eventWaiterCount, 0);
   atomic_init(&vm->runError, 0);
 
   vm->epollFd = epoll_create1(EPOLL_CLOEXEC);
@@ -392,6 +393,7 @@ static int registerFdWaiterLocked(struct VM *vm, struct GreenThread *gt, int fd,
   if (!ownsFd) {
     vm->readableWaiterCount++;
   }
+  atomic_fetch_add_explicit(&vm->eventWaiterCount, 1, memory_order_release);
   return 0;
 }
 
@@ -421,6 +423,7 @@ static struct GreenThread *detachFdWaiterLocked(struct VM *vm, int index,
   gt->waiterIndex = -1;
   gt->waitError = error;
   releaseFdWaiterLocked(vm, index);
+  atomic_fetch_sub_explicit(&vm->eventWaiterCount, 1, memory_order_release);
   return gt;
 }
 
@@ -572,23 +575,26 @@ static void validateClosedFdsLocked(struct VM *vm) {
 }
 
 void vm_process_events(struct VM *vm) {
-  if (vm == NULL || vm->epollFd == -1) {
+  if (vm == NULL || atomic_load_explicit(&vm->eventWaiterCount, memory_order_acquire) == 0 ||
+      pthread_mutex_trylock(&vm->eventLock) != 0) {
     return;
   }
 
   struct epoll_event readyEvents[MAX_EVENT_WAITERS];
-  pthread_mutex_lock(&vm->eventLock);
-  int readyCount = epoll_wait(vm->epollFd, readyEvents, MAX_EVENT_WAITERS, 0);
-  for (int i = 0; i < readyCount; i++) {
-    uint32_t index = (uint32_t)readyEvents[i].data.u64;
-    uint32_t generation = (uint32_t)(readyEvents[i].data.u64 >> 32);
-    if (index >= (uint32_t)vm->fdWaiterCapacity || !vm->fdWaiters[index].active ||
-        vm->fdWaiters[index].generation != generation) {
-      continue;
+  if (atomic_load_explicit(&vm->eventWaiterCount, memory_order_relaxed) > 0) {
+    int readyCount = epoll_wait(vm->epollFd, readyEvents, MAX_EVENT_WAITERS, 0);
+    for (int i = 0; i < readyCount; i++) {
+      uint32_t index = (uint32_t)readyEvents[i].data.u64;
+      uint32_t generation = (uint32_t)(readyEvents[i].data.u64 >> 32);
+      if (index >= (uint32_t)vm->fdWaiterCapacity || !vm->fdWaiters[index].active ||
+          vm->fdWaiters[index].generation != generation) {
+        continue;
+      }
+      struct GreenThread *gt = detachFdWaiterLocked(vm, (int)index, true, 0);
+      vm_complete_park(vm, gt);
     }
-    struct GreenThread *gt = detachFdWaiterLocked(vm, (int)index, true, 0);
-    vm_complete_park(vm, gt);
+    // Linux can remove a raw-closed descriptor without reporting readiness.
+    validateClosedFdsLocked(vm);
   }
-  validateClosedFdsLocked(vm);
   pthread_mutex_unlock(&vm->eventLock);
 }

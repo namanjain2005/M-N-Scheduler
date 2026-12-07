@@ -155,7 +155,9 @@ struct GreenThread* worker_find_runnable_thread(struct Worker* worker){
     }
 
     struct VM* vm = worker->vm;
-    vm_process_events(vm);
+    if (atomic_load_explicit(&vm->eventWaiterCount, memory_order_acquire) > 0) {
+        vm_process_events(vm);
+    }
 
     // Give shared work a turn even when this worker can always pop locally.
     bool checkGlobalFirst = --worker->globalCheckCountdown == 0;
@@ -221,7 +223,6 @@ void* worker_main(void* arg){
     while (started && worker_should_run(vm)) {
         struct GreenThread* gt = worker_find_runnable_thread(worker);
         if (gt == NULL) {
-            vm_process_events(vm);
             usleep(1000);
             continue;
         }
