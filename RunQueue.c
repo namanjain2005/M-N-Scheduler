@@ -2,6 +2,11 @@
 #include <stdlib.h>
 #include <stddef.h>
 
+// The standalone deque probes can pause these operations at known points.
+#ifndef RUN_QUEUE_PROBE
+#define RUN_QUEUE_PROBE(stage, queue) ((void)0)
+#endif
+
 _Static_assert(offsetof(struct RunQueue, bottom) - offsetof(struct RunQueue, top) >=
     RUN_QUEUE_CACHE_LINE_SIZE,
     "RunQueue top and bottom should not share a cache-line-sized slot");
@@ -57,6 +62,7 @@ int enqueueRunQueue(struct RunQueue* rq, struct GreenThread* gt){
 
     atomic_store_explicit(&rq->buffer[bottom & (rq->capacity - 1)],
                           (uintptr_t)(void *)gt, memory_order_relaxed);
+    RUN_QUEUE_PROBE(BEFORE_PUSH_PUBLISH, rq);
     // Publish the slot before thieves can see the new bottom.
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&rq->bottom.value, bottom + 1, memory_order_relaxed);
@@ -84,6 +90,7 @@ struct GreenThread* dequeueRunQueue(struct RunQueue* rq){
                                           memory_order_relaxed);
     if (top == bottom) {
         // The owner and thieves contend for the last item through top.
+        RUN_QUEUE_PROBE(BEFORE_OWNER_LAST_CLAIM, rq);
         bool claimed = atomic_compare_exchange_strong_explicit(
             &rq->top.value, &top, top + 1, memory_order_seq_cst, memory_order_relaxed);
         atomic_store_explicit(&rq->bottom.value, bottom + 1, memory_order_relaxed);
@@ -105,6 +112,7 @@ static size_t sampleStealCount(struct RunQueue* rq, size_t* top){
 static uintptr_t claimTop(struct RunQueue* rq, size_t top){
     // A delayed thief may read a reused slot. Interpret its value as a
     // pointer only after claiming the matching index.
+    RUN_QUEUE_PROBE(BEFORE_STEAL_SLOT_READ, rq);
     uintptr_t slot = atomic_load_explicit(&rq->buffer[top & (rq->capacity - 1)],
                                           memory_order_relaxed);
     if (!atomic_compare_exchange_strong_explicit(
@@ -135,6 +143,7 @@ struct GreenThread* stealHalfRunQueue(struct RunQueue* victim, struct RunQueue* 
     if (first == 0) {
         return NULL;
     }
+    RUN_QUEUE_PROBE(AFTER_BATCH_FIRST_CLAIM, victim);
 
     size_t localBottom = atomic_load_explicit(&local->bottom.value, memory_order_relaxed);
     size_t localTop = atomic_load_explicit(&local->top.value, memory_order_acquire);
@@ -161,6 +170,7 @@ struct GreenThread* stealHalfRunQueue(struct RunQueue* victim, struct RunQueue* 
                               slot, memory_order_relaxed);
     }
     if (copied != 0) {
+        RUN_QUEUE_PROBE(BEFORE_BATCH_PUBLISH, local);
         atomic_thread_fence(memory_order_release);
         atomic_store_explicit(&local->bottom.value, localBottom + copied, memory_order_relaxed);
     }
