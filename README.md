@@ -43,6 +43,10 @@ stops accepting work for that run. After `vm_run()` returns, submissions can
 prepare the next run. Call `vm_destroy()` once the run and submissions have
 finished.
 
+See [Scheduler correctness arguments](docs/scheduler-correctness.md) for
+proofs of queue publication, single claims, park/wake handoff, and shutdown
+admission.
+
 ## Comparison with pthreads
 
 Measurements were taken at runtime commit `23bf278` on a Linux x86-64 machine
