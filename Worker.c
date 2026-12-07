@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #define MAX_QUEUE_SIZE 512
+#define GLOBAL_QUEUE_CHECK_INTERVAL 61
 
 static _Thread_local struct Worker* current_worker;
 
@@ -14,6 +15,7 @@ void worker_init(struct Worker* worker, struct VM* vm, int id){
         return;
     }
     worker->id = id;
+    worker->globalCheckCountdown = GLOBAL_QUEUE_CHECK_INTERVAL;
     worker->vm = vm;
     worker->current_thread = NULL;
     worker->run_queue = aligned_alloc(RUN_QUEUE_CACHE_LINE_SIZE, sizeof(struct RunQueue));
@@ -133,33 +135,30 @@ struct GreenThread* worker_find_runnable_thread(struct Worker* worker){
         return NULL;
     }
 
-    vm_process_events(worker->vm);
-    // okay his is interesting beacuse 
-    //this should be not here i think 
-    //so it should may be more parallel or at least later without like this 
-    //this is not the greatest way to do it feels very weird
-    //this at least should always happen before globalrunqueue
+    struct VM* vm = worker->vm;
+    vm_process_events(vm);
 
-    pthread_mutex_lock(&worker->vm->queueLock);
-    struct GreenThread* gt = worker_dequeue(worker);
-    if (gt != NULL) {
-        atomic_store(&gt->queued, 0);
-        pthread_mutex_unlock(&worker->vm->queueLock);
-        return gt;
+    // Give shared work a turn even when this worker can always pop locally.
+    bool checkGlobalFirst = --worker->globalCheckCountdown == 0;
+    if (checkGlobalFirst) {
+        worker->globalCheckCountdown = GLOBAL_QUEUE_CHECK_INTERVAL;
     }
 
-    gt = vm_dequeue_global_locked(worker->vm);
-    if (gt != NULL) {
-        atomic_store(&gt->queued, 0);
-        pthread_mutex_unlock(&worker->vm->queueLock);
-        return gt;
+    pthread_mutex_lock(&vm->queueLock);
+    struct GreenThread* gt = checkGlobalFirst ? vm_dequeue_global_locked(vm) : NULL;
+    if (gt == NULL) {
+        gt = worker_dequeue(worker);
     }
-
-    gt = worker_steal_from_other(worker);
+    if (gt == NULL && !checkGlobalFirst) {
+        gt = vm_dequeue_global_locked(vm);
+    }
+    if (gt == NULL) {
+        gt = worker_steal_from_other(worker);
+    }
     if (gt != NULL) {
         atomic_store(&gt->queued, 0);
     }
-    pthread_mutex_unlock(&worker->vm->queueLock);
+    pthread_mutex_unlock(&vm->queueLock);
     return gt;
 }
 

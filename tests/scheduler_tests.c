@@ -479,6 +479,56 @@ static void test_full_run_queues_preserve_woken_and_yielded_tasks(void){
     close(fds[1]);
 }
 
+struct GlobalWakeTest {
+    int readFd;
+    bool woke;
+    int yields;
+};
+
+static void wakeIntoGlobalQueue(void* arg){
+    struct GlobalWakeTest* test = arg;
+    int result = gt_wait_readable(test->readFd);
+    CHECK_EQ_INT(result, 0);
+    test->woke = result == 0;
+}
+
+static void keepLocalQueueBusy(void* arg){
+    struct GlobalWakeTest* test = arg;
+    while (!test->woke && test->yields < 61) {
+        test->yields++;
+        gt_yield();
+    }
+    CHECK(test->woke);
+}
+
+static void test_global_wakeup_runs_while_local_queue_stays_busy(void){
+    struct VM vm;
+    int fds[2];
+    int result = makePipe(fds);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        return;
+    }
+
+    result = vm_init(&vm, 1);
+    CHECK_EQ_INT(result, 0);
+    if (result == 0) {
+        ssize_t bytesWritten = write(fds[1], "x", 1);
+        CHECK_EQ_INT(bytesWritten, 1);
+        if (bytesWritten == 1) {
+            struct GlobalWakeTest test = { .readFd = fds[0] };
+            // The local LIFO deque dispatches the waiter first.
+            CHECK(vm_spawn(&vm, keepLocalQueueBusy, &test) > 0);
+            CHECK(vm_spawn(&vm, wakeIntoGlobalQueue, &test) > 0);
+            CHECK_EQ_INT(vm_run(&vm), 0);
+            CHECK(test.yields > 0);
+        }
+        vm_destroy(&vm);
+    }
+    close(fds[0]);
+    close(fds[1]);
+}
+
 struct IntegrationState {
     int readFd;
     int writeFd;
@@ -861,6 +911,7 @@ int main(void){
     RUN_TEST(test_fd_waiter_capacity_and_slot_reuse);
     RUN_TEST(test_readiness_before_park_is_deferred_until_context_is_saved);
     RUN_TEST(test_full_run_queues_preserve_woken_and_yielded_tasks);
+    RUN_TEST(test_global_wakeup_runs_while_local_queue_stays_busy);
     RUN_TEST(test_vm_run_integrates_sleep_read_spawn_and_yield);
     RUN_TEST(test_vm_run_handles_many_simultaneous_fd_waits);
     RUN_TEST(test_run_queue_supports_chase_lev_push_pop_and_steal);
