@@ -128,48 +128,82 @@ int vm_enqueue_ready_thread(struct VM *vm, struct GreenThread *gt) {
 
 int vm_init(struct VM *vm, int workerCount) {
   if (vm == NULL || workerCount <= 0 || workerCount > MAX_WORKERS) {
+    errno = EINVAL;
     return -1;
   }
 
   vm->workerCount = workerCount;
-  vm->freeFdWaiterHead = 0;
+  vm->freeFdWaiterHead = -1;
   vm->fdToWaiter = NULL;
   vm->fdToWaiterSize = 0;
   vm->overflowHead = NULL;
   vm->overflowTail = NULL;
-  vm->epollFd = epoll_create1(EPOLL_CLOEXEC);
-  if (vm->epollFd == -1) {
-    perror("epoll_create1");
-    return -1;
-  }
-
+  vm->runState = VM_IDLE;
+  vm->liveWorkers = 0;
   atomic_init(&vm->nextThreadId, 1);
   atomic_init(&vm->nextSpawnWorker, 0);
   atomic_init(&vm->activeThreadCount, 0);
-  initRunQueue(&vm->globalQueue, MAX_QUEUE_SIZE);
-  pthread_mutex_init(&vm->eventLock, NULL);
-  pthread_mutex_init(&vm->queueLock, NULL);
+  atomic_init(&vm->runError, 0);
+
+  vm->epollFd = epoll_create1(EPOLL_CLOEXEC);
+  if (vm->epollFd == -1) {
+    return -1;
+  }
+
+  int error = 0;
+  if (initRunQueue(&vm->globalQueue, MAX_QUEUE_SIZE) != 0) {
+    error = errno;
+    goto close_epoll;
+  }
+  error = pthread_mutex_init(&vm->eventLock, NULL);
+  if (error != 0) {
+    goto destroy_global;
+  }
+  error = pthread_mutex_init(&vm->queueLock, NULL);
+  if (error != 0) {
+    goto destroy_event_lock;
+  }
+  error = pthread_cond_init(&vm->workersExited, NULL);
+  if (error != 0) {
+    goto destroy_queue_lock;
+  }
 
   for (int i = 0; i < MAX_EVENT_WAITERS; i++) {
-    vm->fdWaiters[i].active = 0;
-    vm->fdWaiters[i].fd = -1;
-    vm->fdWaiters[i].events = 0;
-    vm->fdWaiters[i].ownsFd = 0;
-    vm->fdWaiters[i].generation = 0;
-    vm->fdWaiters[i].nextFree = i + 1;
-    vm->fdWaiters[i].thread = NULL;
+    vm->fdWaiters[i] = (struct FdWaiter){.fd = -1, .nextFree = i + 1};
   }
+  vm->freeFdWaiterHead = 0;
   vm->fdWaiters[MAX_EVENT_WAITERS - 1].nextFree = -1;
 
-  for (int i = 0; i < workerCount; i++) {
-    worker_init(&vm->workers[i], vm, i);
+  int initialized = 0;
+  for (; initialized < workerCount; initialized++) {
+    if (worker_init(&vm->workers[initialized], vm, initialized) != 0) {
+      error = errno;
+      goto destroy_workers;
+    }
   }
-
   return 0;
+
+destroy_workers:
+  while (initialized > 0) {
+    worker_destroy(&vm->workers[--initialized]);
+  }
+  pthread_cond_destroy(&vm->workersExited);
+destroy_queue_lock:
+  pthread_mutex_destroy(&vm->queueLock);
+destroy_event_lock:
+  pthread_mutex_destroy(&vm->eventLock);
+destroy_global:
+  destroyRunQueue(&vm->globalQueue);
+close_epoll:
+  close(vm->epollFd);
+  vm->epollFd = -1;
+  errno = error;
+  return -1;
 }
 
 int vm_spawn(struct VM *vm, GreenThreadFn fn, void *arg) {
   if (vm == NULL || fn == NULL) {
+    errno = EINVAL;
     return -1;
   }
 
@@ -178,40 +212,73 @@ int vm_spawn(struct VM *vm, GreenThreadFn fn, void *arg) {
   if (gt == NULL) {
     return -1;
   }
-
-  atomic_fetch_add(&vm->activeThreadCount, 1);
+  gt->vmOwned = true;
 
   pthread_mutex_lock(&vm->queueLock);
-  atomic_store(&gt->queued, 1);
-  int enqueueResult = enqueueRunQueue(worker_choose_spawn_queue(vm), gt);
+  int error = 0;
+  if (enqueueRunQueue(worker_choose_spawn_queue(vm), gt) != 0) {
+    error = EAGAIN;
+  } else {
+    atomic_store_explicit(&gt->queued, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&vm->activeThreadCount, 1, memory_order_relaxed);
+  }
   pthread_mutex_unlock(&vm->queueLock);
-  if (enqueueResult != 0) {
-    atomic_fetch_sub(&vm->activeThreadCount, 1);
+  if (error != 0) {
     gt_destroy(gt);
+    errno = error;
     return -1;
   }
-
   return id;
 }
 
 int vm_run(struct VM *vm) {
   if (vm == NULL) {
+    errno = EINVAL;
     return -1;
   }
 
-  for (int i = 0; i < vm->workerCount; i++) {
-    if (pthread_create(&vm->workers[i].os_thread, NULL, worker_main,
-                       &vm->workers[i]) != 0) {
-      perror("pthread_create");
-      return -1;
+  pthread_mutex_lock(&vm->queueLock);
+  if (vm->runState != VM_IDLE) {
+    pthread_mutex_unlock(&vm->queueLock);
+    errno = EBUSY;
+    return -1;
+  }
+  vm->runState = VM_STARTING;
+  atomic_store_explicit(&vm->runError, 0, memory_order_relaxed);
+
+  // Workers enter through queueLock, after the startup outcome is known.
+  int started = 0;
+  int error = 0;
+  for (; started < vm->workerCount; started++) {
+    error = pthread_create(&vm->workers[started].os_thread, NULL, worker_main,
+                           &vm->workers[started]);
+    if (error != 0) {
+      break;
     }
   }
+  vm->liveWorkers = started;
+  vm->runState = error == 0 ? VM_RUNNING : VM_STOPPING;
+  while (vm->liveWorkers > 0) {
+    pthread_cond_wait(&vm->workersExited, &vm->queueLock);
+  }
+  pthread_mutex_unlock(&vm->queueLock);
 
-  for (int i = 0; i < vm->workerCount; i++) {
-    if (pthread_join(vm->workers[i].os_thread, NULL) != 0) {
-      perror("pthread_join");
-      return -1;
+  for (int i = 0; i < started; i++) {
+    int joinError = pthread_join(vm->workers[i].os_thread, NULL);
+    if (error == 0) {
+      error = joinError;
     }
+  }
+  if (error == 0) {
+    error = atomic_load_explicit(&vm->runError, memory_order_relaxed);
+  }
+
+  pthread_mutex_lock(&vm->queueLock);
+  vm->runState = VM_IDLE;
+  pthread_mutex_unlock(&vm->queueLock);
+  if (error != 0) {
+    errno = error;
+    return -1;
   }
   return 0;
 }
@@ -226,29 +293,33 @@ void vm_destroy(struct VM *vm) {
   }
 
   for (int i = 0; i < MAX_EVENT_WAITERS; i++) {
-    if (vm->fdWaiters[i].active && vm->fdWaiters[i].ownsFd &&
-        vm->fdWaiters[i].fd != -1) {
-      close(vm->fdWaiters[i].fd);
-      vm->fdWaiters[i].fd = -1;
+    struct FdWaiter *waiter = &vm->fdWaiters[i];
+    if (!waiter->active) {
+      continue;
+    }
+    if (waiter->ownsFd) {
+      close(waiter->fd);
+    }
+    if (waiter->thread->vmOwned) {
+      gt_destroy(waiter->thread);
     }
   }
 
-  if (vm->epollFd != -1) {
-    close(vm->epollFd);
-    vm->epollFd = -1;
-  }
-
+  close(vm->epollFd);
+  vm->epollFd = -1;
   free(vm->fdToWaiter);
   vm->fdToWaiter = NULL;
   vm->fdToWaiterSize = 0;
   vm->freeFdWaiterHead = -1;
 
   struct GreenThread *ready;
-  while (vm->globalQueue.buffer != NULL &&
-         (ready = vm_dequeue_global_locked(vm)) != NULL) {
-    gt_destroy(ready);
+  while ((ready = vm_dequeue_global_locked(vm)) != NULL) {
+    if (ready->vmOwned) {
+      gt_destroy(ready);
+    }
   }
   destroyRunQueue(&vm->globalQueue);
+  pthread_cond_destroy(&vm->workersExited);
   pthread_mutex_destroy(&vm->queueLock);
   pthread_mutex_destroy(&vm->eventLock);
 }

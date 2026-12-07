@@ -18,7 +18,7 @@ struct Worker {
     struct GreenThread* current_thread;
 };
 
-void worker_init(struct Worker* worker, struct VM* vm, int id);
+int worker_init(struct Worker* worker, struct VM* vm, int id);
 void worker_destroy(struct Worker* worker);
 struct Worker* worker_get_current(void);
 int worker_get_current_id(void);

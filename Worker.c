@@ -2,6 +2,7 @@
 #include "GreenThread.h"
 #include "VM.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -10,23 +11,38 @@
 
 static _Thread_local struct Worker* current_worker;
 
-void worker_init(struct Worker* worker, struct VM* vm, int id){
+int worker_init(struct Worker* worker, struct VM* vm, int id){
     if (worker == NULL) {
-        return;
+        errno = EINVAL;
+        return -1;
     }
     worker->id = id;
     worker->globalCheckCountdown = GLOBAL_QUEUE_CHECK_INTERVAL;
     worker->vm = vm;
     worker->current_thread = NULL;
     worker->run_queue = aligned_alloc(RUN_QUEUE_CACHE_LINE_SIZE, sizeof(struct RunQueue));
-    if (worker->run_queue != NULL) {
-        initRunQueue(worker->run_queue, MAX_QUEUE_SIZE);
+    if (worker->run_queue == NULL) {
+        return -1;
     }
+    if (initRunQueue(worker->run_queue, MAX_QUEUE_SIZE) != 0) {
+        int error = errno;
+        free(worker->run_queue);
+        worker->run_queue = NULL;
+        errno = error;
+        return -1;
+    }
+    return 0;
 }
 
 void worker_destroy(struct Worker* worker){
     if (worker == NULL) {
         return;
+    }
+    struct GreenThread* gt;
+    while ((gt = worker_dequeue(worker)) != NULL) {
+        if (gt->vmOwned) {
+            gt_destroy(gt);
+        }
     }
     destroyRunQueue(worker->run_queue);
     free(worker->run_queue);
@@ -92,7 +108,9 @@ static enum GreenThreadState worker_resume(struct Worker* worker, struct GreenTh
     if (gt->state != DONE) {
         gt->state = RUNNING;
         if (swapcontext(&worker->scheduler_context, &gt->context) == -1) {
-            perror("swapcontext");
+            int expected = 0;
+            atomic_compare_exchange_strong_explicit(
+                &worker->vm->runError, &expected, errno, memory_order_relaxed, memory_order_relaxed);
             gt->state = DONE;
         }
     }
@@ -174,12 +192,17 @@ struct RunQueue* worker_choose_spawn_queue(struct VM* vm){
 
 void* worker_main(void* arg){
     struct Worker* worker = arg;
+    struct VM* vm = worker->vm;
     current_worker = worker;
 
-    while (atomic_load(&worker->vm->activeThreadCount) > 0) {
+    pthread_mutex_lock(&vm->queueLock);
+    bool started = vm->runState == VM_RUNNING;
+    pthread_mutex_unlock(&vm->queueLock);
+    while (started && atomic_load_explicit(&vm->activeThreadCount, memory_order_relaxed) > 0 &&
+           atomic_load_explicit(&vm->runError, memory_order_relaxed) == 0) {
         struct GreenThread* gt = worker_find_runnable_thread(worker);
         if (gt == NULL) {
-            vm_process_events(worker->vm);
+            vm_process_events(vm);
             usleep(1000);
             continue;
         }
@@ -187,18 +210,23 @@ void* worker_main(void* arg){
         enum GreenThreadState state = worker_resume(worker, gt);
 
         if (state == DONE) {
-            atomic_fetch_sub(&worker->vm->activeThreadCount, 1);
+            atomic_fetch_sub_explicit(&vm->activeThreadCount, 1, memory_order_relaxed);
             gt_destroy(gt);
         } else if (state == READY) {
-            pthread_mutex_lock(&worker->vm->queueLock);
+            pthread_mutex_lock(&vm->queueLock);
             int expectedQueued = 0;
             if (atomic_compare_exchange_strong(&gt->queued, &expectedQueued, 1) &&
                 worker_enqueue(worker, gt) != 0) {
-                vm_enqueue_global_locked(worker->vm, gt);
+                vm_enqueue_global_locked(vm, gt);
             }
-            pthread_mutex_unlock(&worker->vm->queueLock);
+            pthread_mutex_unlock(&vm->queueLock);
         }
     }
 
+    pthread_mutex_lock(&vm->queueLock);
+    if (--vm->liveWorkers == 0) {
+        pthread_cond_signal(&vm->workersExited);
+    }
+    pthread_mutex_unlock(&vm->queueLock);
     return NULL;
 }

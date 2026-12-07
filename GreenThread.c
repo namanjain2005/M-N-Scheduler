@@ -54,6 +54,7 @@ struct GreenThread *gt_create(int id, GreenThreadFn fn, void *arg) {
   atomic_init(&gt->queued, 0);
   // A new, unscheduled thread has no running context to park.
   atomic_init(&gt->parkHandoff, true);
+  gt->vmOwned = false;
   gt->overflowNext = NULL;
   gt->stack_size = GT_DEFAULT_STACK_SIZE;
   gt->stack = malloc(gt->stack_size);

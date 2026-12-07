@@ -18,11 +18,11 @@ struct FdWaiter {
     int events;
     int ownsFd;
     uint32_t generation;
-    int nextFree;//list more like stack 
-    //but we dont care we just want free slot give me any 
-    //i dont need to worry about fairness of selection slot
+    int nextFree;
     struct GreenThread* thread;
 };
+
+enum VMRunState { VM_IDLE, VM_STARTING, VM_RUNNING, VM_STOPPING };
 
 struct VM {
     int workerCount;
@@ -34,6 +34,10 @@ struct VM {
     struct RunQueue globalQueue;
     pthread_mutex_t eventLock;
     pthread_mutex_t queueLock;
+    pthread_cond_t workersExited;
+    enum VMRunState runState; // Protected by queueLock.
+    int liveWorkers;
+    atomic_int runError;
     struct FdWaiter fdWaiters[MAX_EVENT_WAITERS];
     atomic_int nextThreadId;
     atomic_int nextSpawnWorker;

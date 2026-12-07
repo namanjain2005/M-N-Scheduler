@@ -29,6 +29,7 @@ struct GreenThread {
     enum GreenThreadState state;
     atomic_int queued;
     atomic_bool parkHandoff;
+    bool vmOwned;
     struct GreenThread* overflowNext;
     void* stack; // stack mem
     size_t stack_size;
