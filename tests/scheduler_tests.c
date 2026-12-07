@@ -912,6 +912,76 @@ static void test_run_queue_preserves_entries_across_index_rollover(void){
     destroyRunQueue(&queue);
 }
 
+static void test_idle_worker_steals_oldest_half(void){
+    struct VM vm;
+    int result = vm_init(&vm, 2);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        return;
+    }
+
+    struct GreenThread tasks[5] = {0};
+    struct Worker* victim = &vm.workers[0];
+    struct Worker* thief = &vm.workers[1];
+    for (int i = 0; i < ARRAY_LEN(tasks); i++) {
+        atomic_init(&tasks[i].queued, 1);
+        CHECK_EQ_INT(worker_enqueue(victim, &tasks[i]), 0);
+    }
+
+    CHECK(worker_find_runnable_thread(thief) == &tasks[0]);
+    CHECK_EQ_INT(atomic_load(&tasks[0].queued), 0);
+    CHECK_EQ_INT(atomic_load(&tasks[1].queued), 1);
+    CHECK_EQ_INT(atomic_load(&tasks[2].queued), 1);
+    CHECK(worker_find_runnable_thread(thief) == &tasks[2]);
+    CHECK(worker_find_runnable_thread(thief) == &tasks[1]);
+    CHECK(isRunQueueEmpty(thief->run_queue));
+    CHECK(stealRunQueue(victim->run_queue) == &tasks[3]);
+    CHECK(stealRunQueue(victim->run_queue) == &tasks[4]);
+    CHECK(isRunQueueEmpty(victim->run_queue));
+    vm_destroy(&vm);
+}
+
+static void test_half_steal_respects_capacity_across_index_rollover(void){
+    struct RunQueue victim;
+    struct RunQueue local;
+    int result = initRunQueue(&victim, 8);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        return;
+    }
+    result = initRunQueue(&local, 2);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        destroyRunQueue(&victim);
+        return;
+    }
+
+    struct GreenThread tasks[7] = {0};
+    atomic_store(&victim.top.value, SIZE_MAX - 1);
+    atomic_store(&victim.bottom.value, SIZE_MAX - 1);
+    atomic_store(&local.top.value, SIZE_MAX);
+    atomic_store(&local.bottom.value, SIZE_MAX);
+    CHECK(stealHalfRunQueueLocked(&victim, &local) == NULL);
+    for (int i = 0; i < 6; i++) {
+        CHECK_EQ_INT(enqueueRunQueue(&victim, &tasks[i]), 0);
+    }
+    CHECK_EQ_INT(enqueueRunQueue(&local, &tasks[6]), 0);
+
+    // Take one for dispatch and fill the only free slot with the next oldest.
+    CHECK(stealHalfRunQueueLocked(&victim, &local) == &tasks[0]);
+    CHECK(dequeueRunQueue(&local) == &tasks[1]);
+    CHECK(dequeueRunQueue(&local) == &tasks[6]);
+    CHECK(isRunQueueEmpty(&local));
+    for (int i = 2; i < 5; i++) {
+        CHECK(stealRunQueue(&victim) == &tasks[i]);
+    }
+    CHECK(stealHalfRunQueueLocked(&victim, &local) == &tasks[5]);
+    CHECK(isRunQueueEmpty(&victim));
+    CHECK(isRunQueueEmpty(&local));
+    destroyRunQueue(&local);
+    destroyRunQueue(&victim);
+}
+
 enum { DEQUE_TEST_TASKS = 8192, DEQUE_TEST_THIEVES = 3 };
 
 struct DequeTest {
@@ -1045,6 +1115,8 @@ int main(void){
     RUN_TEST(test_vm_run_handles_many_simultaneous_fd_waits);
     RUN_TEST(test_run_queue_supports_chase_lev_push_pop_and_steal);
     RUN_TEST(test_run_queue_preserves_entries_across_index_rollover);
+    RUN_TEST(test_idle_worker_steals_oldest_half);
+    RUN_TEST(test_half_steal_respects_capacity_across_index_rollover);
     RUN_TEST(test_run_queue_owner_and_thieves_claim_tasks_once);
     RUN_TEST(test_green_and_pthread_workloads_do_the_same_work);
 

@@ -118,6 +118,46 @@ struct GreenThread* stealRunQueue(struct RunQueue* rq){
     return (void *)slot;
 }
 
+struct GreenThread* stealHalfRunQueueLocked(struct RunQueue* victim, struct RunQueue* local){
+    if (victim == NULL || local == NULL || victim == local) {
+        return NULL;
+    }
+
+    size_t top = atomic_load_explicit(&victim->top.value, memory_order_relaxed);
+    size_t bottom = atomic_load_explicit(&victim->bottom.value, memory_order_relaxed);
+    size_t victimCount = bottom - top;
+    if (victimCount == 0) {
+        return NULL;
+    }
+
+    size_t victimMask = victim->capacity - 1;
+    uintptr_t first = atomic_load_explicit(&victim->buffer[top & victimMask],
+                                           memory_order_relaxed);
+    // Reserve the oldest entry for immediate dispatch.
+    size_t buffered = (victimCount - 1) / 2;
+    if (buffered != 0) {
+        size_t localBottom = atomic_load_explicit(&local->bottom.value, memory_order_relaxed);
+        size_t localTop = atomic_load_explicit(&local->top.value, memory_order_relaxed);
+        size_t freeSlots = local->capacity - (localBottom - localTop);
+        if (buffered > freeSlots) {
+            buffered = freeSlots;
+        }
+
+        size_t localMask = local->capacity - 1;
+        for (size_t i = 0; i < buffered; i++) {
+            uintptr_t slot = atomic_load_explicit(
+                &victim->buffer[(top + 1 + i) & victimMask], memory_order_relaxed);
+            atomic_store_explicit(&local->buffer[(localBottom + i) & localMask],
+                                  slot, memory_order_relaxed);
+        }
+        atomic_store_explicit(&local->bottom.value, localBottom + buffered, memory_order_relaxed);
+    }
+
+    // Exclusive access to both queues makes the transfer one operation.
+    atomic_store_explicit(&victim->top.value, top + 1 + buffered, memory_order_relaxed);
+    return (void *)first;
+}
+
 int isRunQueueEmpty(struct RunQueue* rq){
     if (rq == NULL) {
         return 1;

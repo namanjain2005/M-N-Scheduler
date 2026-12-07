@@ -1,6 +1,6 @@
 # Scheduler correctness arguments
 
-These are safety proofs for the scheduler at `fb1ddab`. Each argument names a
+These are safety proofs for the scheduler in this repository. Each argument names a
 forbidden outcome, states the assumptions, and shows which operation rules it
 out. The VM proofs use induction over scheduler transitions. An invariant
 holds initially and survives every allowed transition, so it holds after any
@@ -103,16 +103,24 @@ worker claims that entry, it removes it and clears `queued` before unlocking.
 **Base case.** An empty VM has zero entries. A successful spawn inserts the
 fresh task and sets its queue flag in one critical section.
 
-**Inductive step.** A worker removes one entry under the lock. A second
-worker acquires the lock after that removal, so it cannot claim that entry.
+**Inductive step.** A worker removes the entry it dispatches under the lock.
+A second worker acquires the lock after that removal, so it cannot claim that
+entry.
 After saving a yielded context, its worker changes `queued` from zero to one
 with a CAS and inserts in either the local deque or the global path. An event
 wakeup uses the same queue-flag check after it earns the handoff in §3.
-A failed queue-flag CAS adds zero entries. These are the insertion and
-removal transitions for an admitted task. Thus an entry has at most one
-claimant. The same green thread can receive a fresh entry on a later yield
-or wait. [Worker.c](../Worker.c#L168) · [Worker.c](../Worker.c#L230) ·
-[VM.c](../VM.c#L133) · [VM.c](../VM.c#L229)
+A failed queue-flag CAS adds zero entries. [Worker.c](../Worker.c#L168) ·
+[Worker.c](../Worker.c#L230) · [VM.c](../VM.c#L133) · [VM.c](../VM.c#L229)
+
+**Batch steal.** With `n > 0` victim entries, the worker claims the oldest one
+for dispatch and transfers up to `(n - 1) / 2` more, using integer division
+and capping the transfer at the destination's free capacity. Under exclusive
+access to both deques, it copies those extra entries into free destination
+slots and advances the victim's `top` once past the claimed batch. At unlock,
+each transferred entry is present only in the destination and stays queued.
+The worker clears only the immediately dispatched entry's flag. The batch
+therefore preserves the invariant, including when an index wraps.
+[RunQueue.c](../RunQueue.c#L121) · [Worker.c](../Worker.c#L139)
 
 ## 3. A parked stack cannot be resumed before its context is saved
 

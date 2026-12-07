@@ -141,7 +141,8 @@ static struct GreenThread* worker_steal_from_other(struct Worker* worker){
 
     for (int offset = 1; offset < vm->workerCount; offset++) {
         int victim_index = (worker->id + offset) % vm->workerCount;
-        struct GreenThread* stolen = stealRunQueue(vm->workers[victim_index].run_queue);
+        struct GreenThread* stolen = stealHalfRunQueueLocked(
+            vm->workers[victim_index].run_queue, worker->run_queue);
         if (stolen != NULL) {
             return stolen;
         }
