@@ -6,7 +6,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
-#define MAX_QUEUE_SIZE 512
 #define GLOBAL_QUEUE_CHECK_INTERVAL 61
 
 static _Thread_local struct Worker* current_worker;
@@ -58,23 +57,11 @@ struct RunQueue* get_worker_run_queue(struct Worker* worker){
 }
 
 int worker_enqueue(struct Worker* worker, struct GreenThread* gt){
-    struct RunQueue* queue = get_worker_run_queue(worker);
-    if (queue == NULL || gt == NULL) { 
-        // do you need to check this should enqueueRunQueue not check it ?? 
-        //same for dequeue
-        return -1;
-    }
-
-    return enqueueRunQueue(queue, gt);
+    return enqueueRunQueue(get_worker_run_queue(worker), gt);
 }
 
 struct GreenThread* worker_dequeue(struct Worker* worker){
-    struct RunQueue* queue = get_worker_run_queue(worker);
-    if (queue == NULL) {
-        return NULL;
-    }
-
-    return dequeueRunQueue(queue);
+    return dequeueRunQueue(get_worker_run_queue(worker));
 }
 
 struct Worker* worker_get_current(void){
@@ -141,7 +128,7 @@ static struct GreenThread* worker_steal_from_other(struct Worker* worker){
 
     for (int offset = 1; offset < vm->workerCount; offset++) {
         int victim_index = (worker->id + offset) % vm->workerCount;
-        struct GreenThread* stolen = stealHalfRunQueueLocked(
+        struct GreenThread* stolen = stealHalfRunQueue(
             vm->workers[victim_index].run_queue, worker->run_queue);
         if (stolen != NULL) {
             return stolen;
@@ -166,14 +153,19 @@ struct GreenThread* worker_find_runnable_thread(struct Worker* worker){
         worker->globalCheckCountdown = GLOBAL_QUEUE_CHECK_INTERVAL;
     }
 
-    pthread_mutex_lock(&vm->queueLock);
-    struct GreenThread* gt = checkGlobalFirst ? vm_dequeue_global_locked(vm) : NULL;
+    struct GreenThread* gt = checkGlobalFirst ? vm_dequeue_global(vm) : NULL;
     if (gt == NULL) {
-        gt = worker->preferOldestLocal ? stealRunQueue(worker->run_queue) : worker_dequeue(worker);
-        worker->preferOldestLocal = false;
+        if (worker->preferOldestLocal) {
+            worker->preferOldestLocal = false;
+            gt = stealRunQueue(worker->run_queue);
+        }
+        // An oldest-first claim can lose to a peer while newer work remains.
+        if (gt == NULL) {
+            gt = worker_dequeue(worker);
+        }
     }
     if (gt == NULL && !checkGlobalFirst) {
-        gt = vm_dequeue_global_locked(vm);
+        gt = vm_dequeue_global(vm);
     }
     if (gt == NULL) {
         gt = worker_steal_from_other(worker);
@@ -181,18 +173,7 @@ struct GreenThread* worker_find_runnable_thread(struct Worker* worker){
     if (gt != NULL) {
         atomic_store(&gt->queued, 0);
     }
-    pthread_mutex_unlock(&vm->queueLock);
     return gt;
-}
-
-struct RunQueue* worker_choose_spawn_queue(struct VM* vm){
-    struct Worker* current = worker_get_current();
-    if (current != NULL && current->vm == vm) {
-        return get_worker_run_queue(current);
-    }
-
-    int worker_index = atomic_fetch_add(&vm->nextSpawnWorker, 1) % vm->workerCount;
-    return get_worker_run_queue(&vm->workers[worker_index]);
 }
 
 static bool worker_should_run(struct VM* vm){
@@ -202,14 +183,14 @@ static bool worker_should_run(struct VM* vm){
     }
 
     // Serialize the final idle check with submissions.
-    pthread_mutex_lock(&vm->queueLock);
+    pthread_mutex_lock(&vm->globalLock);
     bool ready = vm->runState == VM_RUNNING &&
         atomic_load_explicit(&vm->activeThreadCount, memory_order_relaxed) > 0 &&
         atomic_load_explicit(&vm->runError, memory_order_relaxed) == 0;
     if (!ready) {
         vm->runState = VM_STOPPING;
     }
-    pthread_mutex_unlock(&vm->queueLock);
+    pthread_mutex_unlock(&vm->globalLock);
     return ready;
 }
 
@@ -218,9 +199,9 @@ void* worker_main(void* arg){
     struct VM* vm = worker->vm;
     current_worker = worker;
 
-    pthread_mutex_lock(&vm->queueLock);
+    pthread_mutex_lock(&vm->globalLock);
     bool started = vm->runState == VM_RUNNING;
-    pthread_mutex_unlock(&vm->queueLock);
+    pthread_mutex_unlock(&vm->globalLock);
     while (started && worker_should_run(vm)) {
         struct GreenThread* gt = worker_find_runnable_thread(worker);
         if (gt == NULL) {
@@ -236,20 +217,18 @@ void* worker_main(void* arg){
         } else if (state == READY) {
             // A yielding thread gives older local work the next local turn.
             worker->preferOldestLocal = true;
-            pthread_mutex_lock(&vm->queueLock);
             int expectedQueued = 0;
             if (atomic_compare_exchange_strong(&gt->queued, &expectedQueued, 1) &&
                 worker_enqueue(worker, gt) != 0) {
-                vm_enqueue_global_locked(vm, gt);
+                vm_enqueue_global(vm, gt);
             }
-            pthread_mutex_unlock(&vm->queueLock);
         }
     }
 
-    pthread_mutex_lock(&vm->queueLock);
+    pthread_mutex_lock(&vm->globalLock);
     if (--vm->liveWorkers == 0) {
         pthread_cond_signal(&vm->workersExited);
     }
-    pthread_mutex_unlock(&vm->queueLock);
+    pthread_mutex_unlock(&vm->globalLock);
     return NULL;
 }

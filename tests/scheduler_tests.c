@@ -574,6 +574,74 @@ static void test_local_child_runs_while_parent_yields(void){
     }
 }
 
+struct ExternalSpawnTest {
+    struct VM* vm;
+    atomic_bool running;
+    atomic_bool release;
+    atomic_bool finished;
+    int runResult;
+    int completed;
+};
+
+static void holdWorkerForExternalSpawn(void* arg){
+    struct ExternalSpawnTest* test = arg;
+    atomic_store_explicit(&test->running, true, memory_order_release);
+    while (!atomic_load_explicit(&test->release, memory_order_acquire)) {
+        sched_yield();
+    }
+}
+
+static void countExternalSpawn(void* arg){
+    struct ExternalSpawnTest* test = arg;
+    test->completed++;
+}
+
+static void* runExternalSpawnVM(void* arg){
+    struct ExternalSpawnTest* test = arg;
+    test->runResult = vm_run(test->vm);
+    atomic_store_explicit(&test->finished, true, memory_order_release);
+    return NULL;
+}
+
+static void test_spawn_from_outside_running_vm_uses_shared_queue(void){
+    struct VM vm;
+    int result = vm_init(&vm, 1);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        return;
+    }
+
+    struct ExternalSpawnTest test = {.vm = &vm};
+    atomic_init(&test.running, false);
+    atomic_init(&test.release, false);
+    atomic_init(&test.finished, false);
+    int id = vm_spawn(&vm, holdWorkerForExternalSpawn, &test);
+    CHECK(id > 0);
+    pthread_t runner;
+    result = id > 0 ? pthread_create(&runner, NULL, runExternalSpawnVM, &test) : -1;
+    CHECK_EQ_INT(result, 0);
+    if (result == 0) {
+        while (!atomic_load_explicit(&test.running, memory_order_acquire) &&
+               !atomic_load_explicit(&test.finished, memory_order_acquire)) {
+            sched_yield();
+        }
+        if (atomic_load_explicit(&test.running, memory_order_acquire)) {
+            for (int i = 0; i <= MAX_QUEUE_SIZE; i++) {
+                CHECK(vm_spawn(&vm, countExternalSpawn, &test) > 0);
+            }
+            CHECK(isRunQueueEmpty(vm.workers[0].run_queue));
+            CHECK(!isRunQueueEmpty(&vm.globalQueue));
+            CHECK(vm.overflowHead != NULL);
+        }
+        atomic_store_explicit(&test.release, true, memory_order_release);
+        CHECK_EQ_INT(pthread_join(runner, NULL), 0);
+        CHECK_EQ_INT(test.runResult, 0);
+        CHECK_EQ_INT(test.completed, MAX_QUEUE_SIZE + 1);
+        CHECK_EQ_INT(atomic_load(&vm.activeThreadCount), 0);
+    }
+    vm_destroy(&vm);
+}
+
 struct ReplaceFdTest {
     int readFd;
     int replacement;
@@ -961,21 +1029,21 @@ static void test_half_steal_respects_capacity_across_index_rollover(void){
     atomic_store(&victim.bottom.value, SIZE_MAX - 1);
     atomic_store(&local.top.value, SIZE_MAX);
     atomic_store(&local.bottom.value, SIZE_MAX);
-    CHECK(stealHalfRunQueueLocked(&victim, &local) == NULL);
+    CHECK(stealHalfRunQueue(&victim, &local) == NULL);
     for (int i = 0; i < 6; i++) {
         CHECK_EQ_INT(enqueueRunQueue(&victim, &tasks[i]), 0);
     }
     CHECK_EQ_INT(enqueueRunQueue(&local, &tasks[6]), 0);
 
     // Take one for dispatch and fill the only free slot with the next oldest.
-    CHECK(stealHalfRunQueueLocked(&victim, &local) == &tasks[0]);
+    CHECK(stealHalfRunQueue(&victim, &local) == &tasks[0]);
     CHECK(dequeueRunQueue(&local) == &tasks[1]);
     CHECK(dequeueRunQueue(&local) == &tasks[6]);
     CHECK(isRunQueueEmpty(&local));
     for (int i = 2; i < 5; i++) {
         CHECK(stealRunQueue(&victim) == &tasks[i]);
     }
-    CHECK(stealHalfRunQueueLocked(&victim, &local) == &tasks[5]);
+    CHECK(stealHalfRunQueue(&victim, &local) == &tasks[5]);
     CHECK(isRunQueueEmpty(&victim));
     CHECK(isRunQueueEmpty(&local));
     destroyRunQueue(&local);
@@ -998,12 +1066,20 @@ static void recordDequeTask(struct DequeTest* test, struct GreenThread* gt){
 
 static void* stealDequeTasks(void* arg){
     struct DequeTest* test = arg;
+    struct RunQueue local;
+    if (initRunQueue(&local, 4) != 0) {
+        return test;
+    }
     for (;;) {
-        struct GreenThread* gt = stealRunQueue(&test->queue);
+        struct GreenThread* gt = dequeueRunQueue(&local);
+        if (gt == NULL) {
+            gt = stealHalfRunQueue(&test->queue, &local);
+        }
         if (gt != NULL) {
             recordDequeTask(test, gt);
         } else if (atomic_load_explicit(&test->ownerFinished, memory_order_acquire) &&
                    isRunQueueEmpty(&test->queue)) {
+            destroyRunQueue(&local);
             return NULL;
         } else {
             sched_yield();
@@ -1026,6 +1102,8 @@ static void test_run_queue_owner_and_thieves_claim_tasks_once(void){
         free(tasks);
         return;
     }
+    atomic_store(&test.queue.top.value, SIZE_MAX - 3);
+    atomic_store(&test.queue.bottom.value, SIZE_MAX - 3);
     atomic_init(&test.ownerFinished, false);
     for (int i = 0; i < DEQUE_TEST_TASKS; i++) {
         atomic_init(&test.visits[i], 0);
@@ -1051,7 +1129,9 @@ static void test_run_queue_owner_and_thieves_claim_tasks_once(void){
     }
     atomic_store_explicit(&test.ownerFinished, true, memory_order_release);
     for (int i = 0; i < started; i++) {
-        CHECK_EQ_INT(pthread_join(thieves[i], NULL), 0);
+        void* failure = NULL;
+        CHECK_EQ_INT(pthread_join(thieves[i], &failure), 0);
+        CHECK(failure == NULL);
     }
 
     CHECK(isRunQueueEmpty(&test.queue));
@@ -1110,6 +1190,7 @@ int main(void){
     RUN_TEST(test_full_run_queues_preserve_woken_and_yielded_tasks);
     RUN_TEST(test_global_wakeup_runs_while_local_queue_stays_busy);
     RUN_TEST(test_local_child_runs_while_parent_yields);
+    RUN_TEST(test_spawn_from_outside_running_vm_uses_shared_queue);
     RUN_TEST(test_close_and_fd_reuse_cancel_the_old_waiter);
     RUN_TEST(test_vm_run_integrates_sleep_read_spawn_and_yield);
     RUN_TEST(test_vm_run_handles_many_simultaneous_fd_waits);

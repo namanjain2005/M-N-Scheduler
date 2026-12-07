@@ -32,8 +32,9 @@ int enqueueRunQueue(struct RunQueue* rq, struct GreenThread* gt);
 struct GreenThread* dequeueRunQueue(struct RunQueue* rq);
 // Any thread may steal. NULL also means a competing operation won the race.
 struct GreenThread* stealRunQueue(struct RunQueue* rq);
-// Hold exclusive access to both queues. Return the oldest stolen task and
-// append the rest of the oldest half (rounded up), limited by local capacity.
-struct GreenThread* stealHalfRunQueueLocked(struct RunQueue* victim, struct RunQueue* local);
+// Only the owner of local may call this. Claim up to half of the sampled
+// victim count (rounded up), one task at a time. Return the first task and
+// append any others to local, stopping on interference or lack of space.
+struct GreenThread* stealHalfRunQueue(struct RunQueue* victim, struct RunQueue* local);
 
 #endif

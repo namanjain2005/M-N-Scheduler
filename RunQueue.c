@@ -94,67 +94,76 @@ struct GreenThread* dequeueRunQueue(struct RunQueue* rq){
     return (void *)slot;
 }
 
-struct GreenThread* stealRunQueue(struct RunQueue* rq){
-    if (rq == NULL) {
-        return NULL;
-    }
-
-    size_t top = atomic_load_explicit(&rq->top.value, memory_order_acquire);
+static size_t sampleStealCount(struct RunQueue* rq, size_t* top){
+    *top = atomic_load_explicit(&rq->top.value, memory_order_acquire);
     atomic_thread_fence(memory_order_seq_cst);
     size_t bottom = atomic_load_explicit(&rq->bottom.value, memory_order_acquire);
-    size_t count = bottom - top;
-    if (count == 0 || count > SIZE_MAX / 2) {
-        return NULL;
-    }
+    size_t count = bottom - *top;
+    return count <= rq->capacity ? count : 0;
+}
 
+static uintptr_t claimTop(struct RunQueue* rq, size_t top){
     // A delayed thief may read a reused slot. Interpret its value as a
     // pointer only after claiming the matching index.
     uintptr_t slot = atomic_load_explicit(&rq->buffer[top & (rq->capacity - 1)],
                                           memory_order_relaxed);
     if (!atomic_compare_exchange_strong_explicit(
             &rq->top.value, &top, top + 1, memory_order_seq_cst, memory_order_relaxed)) {
-        return NULL;
+        return 0;
     }
-    return (void *)slot;
+    return slot;
 }
 
-struct GreenThread* stealHalfRunQueueLocked(struct RunQueue* victim, struct RunQueue* local){
+struct GreenThread* stealRunQueue(struct RunQueue* rq){
+    size_t top;
+    if (rq == NULL || sampleStealCount(rq, &top) == 0) {
+        return NULL;
+    }
+    return (void *)claimTop(rq, top);
+}
+
+struct GreenThread* stealHalfRunQueue(struct RunQueue* victim, struct RunQueue* local){
     if (victim == NULL || local == NULL || victim == local) {
         return NULL;
     }
-
-    size_t top = atomic_load_explicit(&victim->top.value, memory_order_relaxed);
-    size_t bottom = atomic_load_explicit(&victim->bottom.value, memory_order_relaxed);
-    size_t victimCount = bottom - top;
-    if (victimCount == 0) {
+    size_t top;
+    size_t count = sampleStealCount(victim, &top);
+    if (count == 0) {
+        return NULL;
+    }
+    uintptr_t first = claimTop(victim, top);
+    if (first == 0) {
         return NULL;
     }
 
-    size_t victimMask = victim->capacity - 1;
-    uintptr_t first = atomic_load_explicit(&victim->buffer[top & victimMask],
-                                           memory_order_relaxed);
-    // Reserve the oldest entry for immediate dispatch.
-    size_t buffered = (victimCount - 1) / 2;
-    if (buffered != 0) {
-        size_t localBottom = atomic_load_explicit(&local->bottom.value, memory_order_relaxed);
-        size_t localTop = atomic_load_explicit(&local->top.value, memory_order_relaxed);
-        size_t freeSlots = local->capacity - (localBottom - localTop);
-        if (buffered > freeSlots) {
-            buffered = freeSlots;
-        }
-
-        size_t localMask = local->capacity - 1;
-        for (size_t i = 0; i < buffered; i++) {
-            uintptr_t slot = atomic_load_explicit(
-                &victim->buffer[(top + 1 + i) & victimMask], memory_order_relaxed);
-            atomic_store_explicit(&local->buffer[(localBottom + i) & localMask],
-                                  slot, memory_order_relaxed);
-        }
-        atomic_store_explicit(&local->bottom.value, localBottom + buffered, memory_order_relaxed);
+    size_t localBottom = atomic_load_explicit(&local->bottom.value, memory_order_relaxed);
+    size_t localTop = atomic_load_explicit(&local->top.value, memory_order_acquire);
+    size_t freeSlots = local->capacity - (localBottom - localTop);
+    size_t limit = (count - 1) / 2;
+    if (limit > freeSlots) {
+        limit = freeSlots;
     }
 
-    // Exclusive access to both queues makes the transfer one operation.
-    atomic_store_explicit(&victim->top.value, top + 1 + buffered, memory_order_relaxed);
+    size_t copied = 0;
+    size_t localMask = local->capacity - 1;
+    for (; copied < limit; copied++) {
+        size_t nextTop;
+        // The owner can shrink bottom without advancing top. Recheck both
+        // indices through the usual single-item steal protocol for each entry.
+        if (sampleStealCount(victim, &nextTop) == 0 || nextTop != top + 1 + copied) {
+            break;
+        }
+        uintptr_t slot = claimTop(victim, nextTop);
+        if (slot == 0) {
+            break;
+        }
+        atomic_store_explicit(&local->buffer[(localBottom + copied) & localMask],
+                              slot, memory_order_relaxed);
+    }
+    if (copied != 0) {
+        atomic_thread_fence(memory_order_release);
+        atomic_store_explicit(&local->bottom.value, localBottom + copied, memory_order_relaxed);
+    }
     return (void *)first;
 }
 
