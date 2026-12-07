@@ -509,19 +509,13 @@ static int runGreenSleepBenchmark(int workers, int tasks, int delayMs){
     long long startNs;
     long long elapsedNs;
     int result = 0;
-    int schedulerWorkers = 1;
-
-    (void)workers;
-
     jobs = calloc((size_t)tasks, sizeof(*jobs));
     if (jobs == NULL) {
         perror("calloc");
         return 1;
     }
 
-    /* Timer wakeups currently exercise the scheduler's shared queue heavily;
-       keep this benchmark deterministic until that queue is lock-free-safe. */
-    if (vm_init(&vm, schedulerWorkers) != 0) {
+    if (vm_init(&vm, workers) != 0) {
         fprintf(stderr, "vm_init failed\n");
         free(jobs);
         return 1;
@@ -546,7 +540,7 @@ static int runGreenSleepBenchmark(int workers, int tasks, int delayMs){
     vm_destroy(&vm);
 
     printf("mode=green workload=sleep workers=%d tasks=%d delay_ms=%d elapsed_ms=%.3f stack_reserved_kb=%zu vm_peak_kb=%ld vm_rss_kb=%ld\n",
-        schedulerWorkers,
+        workers,
         tasks,
         delayMs,
         (double)elapsedNs / 1000000.0,
