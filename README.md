@@ -2,8 +2,8 @@
 
 Small C playground for learning how green threads and runtime schedulers work.
 
-Current milestone: cooperative M:N scheduling with per-worker queues, simple
-work stealing, and scheduler-managed event waits.
+Current milestone: cooperative M:N scheduling with atomic per-worker
+deques, half-queue stealing, and scheduler-managed event waits.
 
 ```sh
 make run
@@ -51,6 +51,13 @@ See [Single-task versus half-queue stealing](docs/steal-benchmark.md) for
 wall time and victim-queue transfer counts on balanced and concentrated work.
 
 ## Comparison with pthreads
+
+See [Runtime comparison with pthreads](docs/pthread-comparison.md) for
+current measurements against the previous VM queue lock, a pthread pool,
+and one pthread per job. The report covers CPU scaling, tiny jobs, sleeps,
+and yields, with commands to reproduce the results.
+
+### Earlier measurements
 
 Measurements were taken at runtime commit `23bf278` on a Linux x86-64 machine
 with an Intel Core i3-3120M (two physical cores, four logical CPUs).
