@@ -18,6 +18,7 @@ int worker_init(struct Worker* worker, struct VM* vm, int id){
     }
     worker->id = id;
     worker->globalCheckCountdown = GLOBAL_QUEUE_CHECK_INTERVAL;
+    worker->preferOldestLocal = false;
     worker->vm = vm;
     worker->current_thread = NULL;
     worker->run_queue = aligned_alloc(RUN_QUEUE_CACHE_LINE_SIZE, sizeof(struct RunQueue));
@@ -165,7 +166,8 @@ struct GreenThread* worker_find_runnable_thread(struct Worker* worker){
     pthread_mutex_lock(&vm->queueLock);
     struct GreenThread* gt = checkGlobalFirst ? vm_dequeue_global_locked(vm) : NULL;
     if (gt == NULL) {
-        gt = worker_dequeue(worker);
+        gt = worker->preferOldestLocal ? stealRunQueue(worker->run_queue) : worker_dequeue(worker);
+        worker->preferOldestLocal = false;
     }
     if (gt == NULL && !checkGlobalFirst) {
         gt = vm_dequeue_global_locked(vm);
@@ -230,6 +232,8 @@ void* worker_main(void* arg){
             atomic_fetch_sub_explicit(&vm->activeThreadCount, 1, memory_order_relaxed);
             gt_destroy(gt);
         } else if (state == READY) {
+            // A yielding thread gives older local work the next local turn.
+            worker->preferOldestLocal = true;
             pthread_mutex_lock(&vm->queueLock);
             int expectedQueued = 0;
             if (atomic_compare_exchange_strong(&gt->queued, &expectedQueued, 1) &&

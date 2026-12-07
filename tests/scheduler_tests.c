@@ -529,6 +529,32 @@ static void test_global_wakeup_runs_while_local_queue_stays_busy(void){
     close(fds[1]);
 }
 
+static void markChildRan(void* arg){
+    *(bool*)arg = true;
+}
+
+static void yieldUntilChildRuns(void* arg){
+    bool* ran = arg;
+    CHECK(gt_spawn(markChildRan, ran) > 0);
+    for (int i = 0; i < 61 && !*ran; i++) {
+        gt_yield();
+    }
+    CHECK(*ran);
+}
+
+static void test_local_child_runs_while_parent_yields(void){
+    struct VM vm;
+    int result = vm_init(&vm, 1);
+    CHECK_EQ_INT(result, 0);
+    if (result == 0) {
+        bool childRan = false;
+        CHECK(vm_spawn(&vm, yieldUntilChildRuns, &childRan) > 0);
+        CHECK_EQ_INT(vm_run(&vm), 0);
+        CHECK(childRan);
+        vm_destroy(&vm);
+    }
+}
+
 struct IntegrationState {
     int readFd;
     int writeFd;
@@ -912,6 +938,7 @@ int main(void){
     RUN_TEST(test_readiness_before_park_is_deferred_until_context_is_saved);
     RUN_TEST(test_full_run_queues_preserve_woken_and_yielded_tasks);
     RUN_TEST(test_global_wakeup_runs_while_local_queue_stays_busy);
+    RUN_TEST(test_local_child_runs_while_parent_yields);
     RUN_TEST(test_vm_run_integrates_sleep_read_spawn_and_yield);
     RUN_TEST(test_vm_run_handles_many_simultaneous_fd_waits);
     RUN_TEST(test_run_queue_supports_chase_lev_push_pop_and_steal);

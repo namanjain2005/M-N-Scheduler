@@ -11,6 +11,7 @@ struct GreenThread;
 struct Worker {
     int id;
     unsigned int globalCheckCountdown;
+    bool preferOldestLocal;
     struct VM* vm;
     struct RunQueue* run_queue;
     pthread_t os_thread;
