@@ -15,20 +15,22 @@ struct CacheAlignedAtomic {
     char padding[RUN_QUEUE_CACHE_LINE_SIZE - sizeof(_Atomic size_t)];
 };
 
-//had to check properly seems very overheady
 struct RunQueue{
-    // Keep thief-owned top and owner-owned bottom on different cache lines.
-    struct CacheAlignedAtomic top;//to steal from
-    struct CacheAlignedAtomic bottom;//next aval slot and owner work
-    size_t capacity; // capacity power of two
-    struct GreenThread **buffer;
+    // Keep the steal index and the owner's index on different cache lines.
+    struct CacheAlignedAtomic top;
+    struct CacheAlignedAtomic bottom;
+    size_t capacity;
+    _Atomic uintptr_t *buffer;
 };
 
 int initRunQueue(struct RunQueue* rq, size_t capacity);
 void destroyRunQueue(struct RunQueue* rq);
+// Treat this snapshot as a hint while the owner or thieves are active.
 int isRunQueueEmpty(struct RunQueue* rq);
+// Only the owner pushes and pops. A full push returns -1.
 int enqueueRunQueue(struct RunQueue* rq, struct GreenThread* gt);
 struct GreenThread* dequeueRunQueue(struct RunQueue* rq);
+// Any thread may steal. NULL also means a competing operation won the race.
 struct GreenThread* stealRunQueue(struct RunQueue* rq);
 
 #endif

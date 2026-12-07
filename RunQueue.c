@@ -1,6 +1,5 @@
 #include "RunQueue.h"
 #include <stdlib.h>
-#include <assert.h>
 #include <stddef.h>
 
 _Static_assert(offsetof(struct RunQueue, bottom) - offsetof(struct RunQueue, top) >=
@@ -18,14 +17,23 @@ int initRunQueue(struct RunQueue* rq, size_t capacity){
     if (rq == NULL) {
         return -1;
     }
-    assert(capacity != 0 && (capacity & (capacity - 1)) == 0);
-    rq->buffer = calloc(capacity, sizeof(struct GreenThread *));
+    atomic_init(&rq->top.value, 0);
+    atomic_init(&rq->bottom.value, 0);
+    rq->capacity = 0;
+    rq->buffer = NULL;
+    if (capacity == 0 || capacity > SIZE_MAX / 2 ||
+        (capacity & (capacity - 1)) != 0) {
+        return -1;
+    }
+
+    rq->buffer = calloc(capacity, sizeof(*rq->buffer));
     if (rq->buffer == NULL) {
         return -1;
     }
 
-    atomic_init(&rq->top.value, 0);
-    atomic_init(&rq->bottom.value, 0);
+    for (size_t i = 0; i < capacity; i++) {
+        atomic_init(&rq->buffer[i], 0);
+    }
     rq->capacity = capacity;
     return 0;
 }
@@ -43,70 +51,71 @@ int enqueueRunQueue(struct RunQueue* rq, struct GreenThread* gt){
     }
     size_t bottom = atomic_load_explicit(&rq->bottom.value, memory_order_relaxed);
     size_t top = atomic_load_explicit(&rq->top.value, memory_order_acquire);
-    if (bottom - top >= rq->capacity){
-        // there are many similar spurious failure in this
-        // but it is fine as bottom top getting changed is rare
+    if (bottom - top >= rq->capacity) {
         return -1;
     }
 
-    rq->buffer[bottom & (rq->capacity - 1)] = gt;
-    atomic_thread_fence(memory_order_release);//publish item before we say we can steal
-    atomic_store_explicit(&rq->bottom.value,bottom + 1,memory_order_relaxed);
+    atomic_store_explicit(&rq->buffer[bottom & (rq->capacity - 1)],
+                          (uintptr_t)(void *)gt, memory_order_relaxed);
+    // Publish the slot before thieves can see the new bottom.
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&rq->bottom.value, bottom + 1, memory_order_relaxed);
     return 0;
 }
 
 struct GreenThread* dequeueRunQueue(struct RunQueue* rq){
-    if (rq == NULL){
+    if (rq == NULL) {
         return NULL;
     }
 
-    size_t bottom = atomic_load_explicit(&rq->bottom.value,memory_order_relaxed);
-    if(bottom == 0){
-        size_t top = atomic_load_explicit(&rq->top.value,memory_order_relaxed);
-        if (top > bottom) {
-            atomic_store_explicit(&rq->bottom.value,top,memory_order_relaxed);
-        }
-        return NULL;
-    }
-    bottom--;
-    atomic_store_explicit(&rq->bottom.value,bottom,memory_order_relaxed);
+    size_t bottom = atomic_load_explicit(&rq->bottom.value, memory_order_relaxed) - 1;
+    atomic_store_explicit(&rq->bottom.value, bottom, memory_order_relaxed);
     atomic_thread_fence(memory_order_seq_cst);
-    size_t top = atomic_load_explicit(&rq->top.value,memory_order_relaxed);
+    size_t top = atomic_load_explicit(&rq->top.value, memory_order_relaxed);
 
-    if (top <= bottom){
-        struct GreenThread *gt = rq->buffer[bottom & (rq->capacity - 1)];
-        if (top == bottom){
-            if (!atomic_compare_exchange_strong(&rq->top.value,&top,top + 1)){
-                gt = NULL;
-            }
-            atomic_store(&rq->bottom.value,bottom + 1);
-        }
-        return gt;
+    // Capacity is below half the index range, so a large distance means
+    // bottom is behind top. This also covers the empty decrement at zero.
+    if (bottom - top > SIZE_MAX / 2) {
+        atomic_store_explicit(&rq->bottom.value, bottom + 1, memory_order_relaxed);
+        return NULL;
     }
-    atomic_store_explicit(&rq->bottom.value,top,memory_order_relaxed);
-    return NULL;
+
+    uintptr_t slot = atomic_load_explicit(&rq->buffer[bottom & (rq->capacity - 1)],
+                                          memory_order_relaxed);
+    if (top == bottom) {
+        // The owner and thieves contend for the last item through top.
+        bool claimed = atomic_compare_exchange_strong_explicit(
+            &rq->top.value, &top, top + 1, memory_order_seq_cst, memory_order_relaxed);
+        atomic_store_explicit(&rq->bottom.value, bottom + 1, memory_order_relaxed);
+        if (!claimed) {
+            return NULL;
+        }
+    }
+    return (void *)slot;
 }
 
 struct GreenThread* stealRunQueue(struct RunQueue* rq){
-    if (rq == NULL){
+    if (rq == NULL) {
         return NULL;
     }
 
-    size_t top = atomic_load_explicit(&rq->top.value,memory_order_acquire);
-
+    size_t top = atomic_load_explicit(&rq->top.value, memory_order_acquire);
     atomic_thread_fence(memory_order_seq_cst);
-
-    size_t bottom =atomic_load_explicit(&rq->bottom.value,memory_order_acquire);
-
-    if (top >= bottom)
+    size_t bottom = atomic_load_explicit(&rq->bottom.value, memory_order_acquire);
+    size_t count = bottom - top;
+    if (count == 0 || count > SIZE_MAX / 2) {
         return NULL;
+    }
 
-    struct GreenThread *gt = rq->buffer[top & (rq->capacity - 1)];
-
-    if (atomic_compare_exchange_strong_explicit(&rq->top.value,&top,top + 1,memory_order_seq_cst,memory_order_relaxed))
-        return gt;
-
-    return NULL;
+    // A delayed thief may read a reused slot. Interpret its value as a
+    // pointer only after claiming the matching index.
+    uintptr_t slot = atomic_load_explicit(&rq->buffer[top & (rq->capacity - 1)],
+                                          memory_order_relaxed);
+    if (!atomic_compare_exchange_strong_explicit(
+            &rq->top.value, &top, top + 1, memory_order_seq_cst, memory_order_relaxed)) {
+        return NULL;
+    }
+    return (void *)slot;
 }
 
 int isRunQueueEmpty(struct RunQueue* rq){
@@ -115,5 +124,6 @@ int isRunQueueEmpty(struct RunQueue* rq){
     }
     size_t top = atomic_load_explicit(&rq->top.value, memory_order_acquire);
     size_t bottom = atomic_load_explicit(&rq->bottom.value, memory_order_acquire);
-    return top >= bottom;
+    size_t count = bottom - top;
+    return count == 0 || count > SIZE_MAX / 2;
 }

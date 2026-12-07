@@ -11,6 +11,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -709,6 +710,112 @@ static void test_run_queue_supports_chase_lev_push_pop_and_steal(void){
     gt_destroy(third);
 }
 
+static void test_run_queue_preserves_entries_across_index_rollover(void){
+    struct RunQueue queue;
+    struct GreenThread tasks[3] = {0};
+    int result = initRunQueue(&queue, 2);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        return;
+    }
+
+    atomic_store(&queue.top.value, SIZE_MAX);
+    atomic_store(&queue.bottom.value, SIZE_MAX);
+    CHECK(dequeueRunQueue(&queue) == NULL);
+    CHECK_EQ_INT(enqueueRunQueue(&queue, &tasks[0]), 0);
+    CHECK_EQ_INT(enqueueRunQueue(&queue, &tasks[1]), 0);
+    CHECK_EQ_INT(enqueueRunQueue(&queue, &tasks[2]), -1);
+    CHECK(!isRunQueueEmpty(&queue));
+    CHECK(dequeueRunQueue(&queue) == &tasks[1]);
+    CHECK(stealRunQueue(&queue) == &tasks[0]);
+    CHECK(isRunQueueEmpty(&queue));
+    CHECK(dequeueRunQueue(&queue) == NULL);
+    CHECK_EQ_INT(enqueueRunQueue(&queue, &tasks[2]), 0);
+    CHECK(dequeueRunQueue(&queue) == &tasks[2]);
+    CHECK(stealRunQueue(&queue) == NULL);
+    destroyRunQueue(&queue);
+}
+
+enum { DEQUE_TEST_TASKS = 8192, DEQUE_TEST_THIEVES = 3 };
+
+struct DequeTest {
+    struct RunQueue queue;
+    atomic_bool ownerFinished;
+    atomic_int visits[DEQUE_TEST_TASKS];
+};
+
+static void recordDequeTask(struct DequeTest* test, struct GreenThread* gt){
+    if (gt != NULL) {
+        atomic_fetch_add_explicit(&test->visits[gt->id], 1, memory_order_relaxed);
+    }
+}
+
+static void* stealDequeTasks(void* arg){
+    struct DequeTest* test = arg;
+    for (;;) {
+        struct GreenThread* gt = stealRunQueue(&test->queue);
+        if (gt != NULL) {
+            recordDequeTask(test, gt);
+        } else if (atomic_load_explicit(&test->ownerFinished, memory_order_acquire) &&
+                   isRunQueueEmpty(&test->queue)) {
+            return NULL;
+        } else {
+            sched_yield();
+        }
+    }
+}
+
+static void test_run_queue_owner_and_thieves_claim_tasks_once(void){
+    struct DequeTest test;
+    pthread_t thieves[DEQUE_TEST_THIEVES];
+    struct GreenThread* tasks = calloc(DEQUE_TEST_TASKS, sizeof(*tasks));
+    CHECK(tasks != NULL);
+    if (tasks == NULL) {
+        return;
+    }
+
+    int result = initRunQueue(&test.queue, 8);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        free(tasks);
+        return;
+    }
+    atomic_init(&test.ownerFinished, false);
+    for (int i = 0; i < DEQUE_TEST_TASKS; i++) {
+        atomic_init(&test.visits[i], 0);
+    }
+
+    int started = 0;
+    for (; started < DEQUE_TEST_THIEVES; started++) {
+        result = pthread_create(&thieves[started], NULL, stealDequeTasks, &test);
+        CHECK_EQ_INT(result, 0);
+        if (result != 0) {
+            break;
+        }
+    }
+
+    for (int i = 0; i < DEQUE_TEST_TASKS; i++) {
+        tasks[i].id = i;
+        while (enqueueRunQueue(&test.queue, &tasks[i]) != 0) {
+            recordDequeTask(&test, dequeueRunQueue(&test.queue));
+        }
+        if (i % 4 == 0) {
+            recordDequeTask(&test, dequeueRunQueue(&test.queue));
+        }
+    }
+    atomic_store_explicit(&test.ownerFinished, true, memory_order_release);
+    for (int i = 0; i < started; i++) {
+        CHECK_EQ_INT(pthread_join(thieves[i], NULL), 0);
+    }
+
+    CHECK(isRunQueueEmpty(&test.queue));
+    for (int i = 0; i < DEQUE_TEST_TASKS; i++) {
+        CHECK_EQ_INT(atomic_load_explicit(&test.visits[i], memory_order_relaxed), 1);
+    }
+    destroyRunQueue(&test.queue);
+    free(tasks);
+}
+
 static void test_green_and_pthread_workloads_do_the_same_work(void){
     struct VM vm;
     pthread_t threads[COMPARISON_TASKS];
@@ -757,6 +864,8 @@ int main(void){
     RUN_TEST(test_vm_run_integrates_sleep_read_spawn_and_yield);
     RUN_TEST(test_vm_run_handles_many_simultaneous_fd_waits);
     RUN_TEST(test_run_queue_supports_chase_lev_push_pop_and_steal);
+    RUN_TEST(test_run_queue_preserves_entries_across_index_rollover);
+    RUN_TEST(test_run_queue_owner_and_thieves_claim_tasks_once);
     RUN_TEST(test_green_and_pthread_workloads_do_the_same_work);
 
     if (testsFailed == 0) {
