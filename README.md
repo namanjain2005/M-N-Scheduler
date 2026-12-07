@@ -47,6 +47,9 @@ See [Scheduler correctness arguments](docs/scheduler-correctness.md) for
 proofs of queue publication, single claims, park/wake handoff, and shutdown
 admission.
 
+See [Single-task versus half-queue stealing](docs/steal-benchmark.md) for
+wall time and victim-queue transfer counts on balanced and concentrated work.
+
 ## Comparison with pthreads
 
 Measurements were taken at runtime commit `23bf278` on a Linux x86-64 machine
