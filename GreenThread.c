@@ -1,3 +1,7 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "GreenThread.h"
 #include "VM.h"
 #include "Worker.h"
@@ -6,6 +10,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 
 /*
@@ -174,7 +179,13 @@ void gt_sleep_ms(int milliseconds) {
   }
 
   if (gt_yield_and_wait(gt_register_sleep_waiter, &milliseconds) != 0) {
-    gt_yield();
+    // Resource exhaustion can prevent registration. Honor the delay anyway.
+    struct timespec delay = {
+        .tv_sec = milliseconds / 1000,
+        .tv_nsec = (long)(milliseconds % 1000) * 1000000L,
+    };
+    while (nanosleep(&delay, &delay) == -1 && errno == EINTR) {
+    }
   }
 }
 

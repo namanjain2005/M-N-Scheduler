@@ -81,16 +81,14 @@ static void sleepOneMillisecond(void){
 }
 
 static int countFreeFdWaiters(const struct VM* vm){
-    bool seen[MAX_EVENT_WAITERS] = { false };
     int count = 0;
     int index = vm->freeFdWaiterHead;
 
     while (index != -1) {
-        if (index < 0 || index >= MAX_EVENT_WAITERS || seen[index]) {
+        if (index < 0 || index >= vm->fdWaiterCapacity || count == vm->fdWaiterCapacity) {
             return -1;
         }
 
-        seen[index] = true;
         count++;
         index = vm->fdWaiters[index].nextFree;
     }
@@ -101,7 +99,7 @@ static int countFreeFdWaiters(const struct VM* vm){
 static int activeFdWaiterCount(const struct VM* vm){
     int count = 0;
 
-    for (int i = 0; i < MAX_EVENT_WAITERS; i++) {
+    for (int i = 0; i < vm->fdWaiterCapacity; i++) {
         if (vm->fdWaiters[i].active) {
             count++;
         }
@@ -313,8 +311,6 @@ static void test_fd_waiter_capacity_and_slot_reuse(void){
     CHECK_EQ_INT(vm_register_readable(&vm, extraWaiter, extraFds[0]), 0);
     CHECK_EQ_INT(activeFdWaiterCount(&vm), MAX_EVENT_WAITERS);
     CHECK_EQ_INT(countFreeFdWaiters(&vm), 0);
-    extraWaiter = NULL;
-
     vm_destroy(&vm);
 
     for (int i = 0; i < MAX_EVENT_WAITERS; i++) {
@@ -329,6 +325,29 @@ static void test_fd_waiter_capacity_and_slot_reuse(void){
     gt_destroy(extraWaiter);
     close(extraFds[0]);
     close(extraFds[1]);
+}
+
+static void test_sleep_waiters_can_grow_past_the_readable_limit(void){
+    struct VM vm;
+    int result = vm_init(&vm, 1);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        return;
+    }
+
+    struct GreenThread* sleepers[MAX_EVENT_WAITERS + 1] = {0};
+    for (int i = 0; i < ARRAY_LEN(sleepers); i++) {
+        sleepers[i] = gt_create(i + 1, noopThread, NULL);
+        CHECK(sleepers[i] != NULL);
+        if (sleepers[i] != NULL) {
+            CHECK_EQ_INT(vm_register_sleep(&vm, sleepers[i], 1000), 0);
+        }
+    }
+    CHECK_EQ_INT(activeFdWaiterCount(&vm), ARRAY_LEN(sleepers));
+    vm_destroy(&vm);
+    for (int i = 0; i < ARRAY_LEN(sleepers); i++) {
+        gt_destroy(sleepers[i]);
+    }
 }
 
 struct EarlyWakeTask {
@@ -1016,6 +1035,7 @@ int main(void){
     RUN_TEST(test_register_sleep_accepts_zero_and_negative_delay);
     RUN_TEST(test_fd_waiter_table_grows_for_large_fd);
     RUN_TEST(test_fd_waiter_capacity_and_slot_reuse);
+    RUN_TEST(test_sleep_waiters_can_grow_past_the_readable_limit);
     RUN_TEST(test_readiness_before_park_is_deferred_until_context_is_saved);
     RUN_TEST(test_full_run_queues_preserve_woken_and_yielded_tasks);
     RUN_TEST(test_global_wakeup_runs_while_local_queue_stays_busy);

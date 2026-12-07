@@ -38,7 +38,8 @@ struct VM {
     enum VMRunState runState; // Protected by queueLock.
     int liveWorkers;
     atomic_int runError;
-    struct FdWaiter fdWaiters[MAX_EVENT_WAITERS];
+    struct FdWaiter* fdWaiters;
+    int fdWaiterCapacity;
     int readableWaiterCount; // Protected by eventLock.
     uint64_t nextFdValidationNs;
     atomic_int nextThreadId;

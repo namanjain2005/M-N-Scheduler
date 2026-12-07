@@ -47,29 +47,46 @@ static int ensureFdTableCapacity(struct VM *vm, int fd) {
   return 0;
 }
 
-static int allocateFdWaiterLocked(struct VM *vm) {
-  int index = vm->freeFdWaiterHead;
-  if (index == -1) {
-    errno = ENOSPC;
+static int growFdWaiters(struct VM *vm) {
+  int oldCapacity = vm->fdWaiterCapacity;
+  if (oldCapacity > INT_MAX / 2) {
+    errno = ENOMEM;
+    return -1;
+  }
+  int capacity = oldCapacity == 0 ? MAX_EVENT_WAITERS : oldCapacity * 2;
+  struct FdWaiter *waiters = realloc(vm->fdWaiters, (size_t)capacity * sizeof(*waiters));
+  if (waiters == NULL) {
     return -1;
   }
 
+  for (int i = oldCapacity; i < capacity; i++) {
+    waiters[i] = (struct FdWaiter){.fd = -1, .nextFree = i + 1};
+  }
+  waiters[capacity - 1].nextFree = vm->freeFdWaiterHead;
+  vm->freeFdWaiterHead = oldCapacity;
+  vm->fdWaiterCapacity = capacity;
+  vm->fdWaiters = waiters;
+  return 0;
+}
+
+static int allocateFdWaiterLocked(struct VM *vm) {
+  if (vm->freeFdWaiterHead == -1 && growFdWaiters(vm) != 0) {
+    return -1;
+  }
+
+  int index = vm->freeFdWaiterHead;
   vm->freeFdWaiterHead = vm->fdWaiters[index].nextFree;
-  vm->fdWaiters[index].nextFree = -1;
   return index;
 }
 
 static void releaseFdWaiterLocked(struct VM *vm, int index) {
-  if (index < 0 || index >= MAX_EVENT_WAITERS) {
-    return;
-  }
-
-  vm->fdWaiters[index].active = 0;
-  vm->fdWaiters[index].fd = -1;
-  vm->fdWaiters[index].events = 0;
-  vm->fdWaiters[index].ownsFd = 0;
-  vm->fdWaiters[index].thread = NULL;
-  vm->fdWaiters[index].nextFree = vm->freeFdWaiterHead;
+  struct FdWaiter *waiter = &vm->fdWaiters[index];
+  waiter->active = 0;
+  waiter->fd = -1;
+  waiter->events = 0;
+  waiter->ownsFd = 0;
+  waiter->thread = NULL;
+  waiter->nextFree = vm->freeFdWaiterHead;
   vm->freeFdWaiterHead = index;
 }
 
@@ -138,6 +155,8 @@ int vm_init(struct VM *vm, int workerCount) {
   vm->freeFdWaiterHead = -1;
   vm->fdToWaiter = NULL;
   vm->fdToWaiterSize = 0;
+  vm->fdWaiters = NULL;
+  vm->fdWaiterCapacity = 0;
   vm->readableWaiterCount = 0;
   vm->nextFdValidationNs = 0;
   vm->overflowHead = NULL;
@@ -159,9 +178,13 @@ int vm_init(struct VM *vm, int workerCount) {
     error = errno;
     goto close_epoll;
   }
+  if (growFdWaiters(vm) != 0) {
+    error = errno;
+    goto destroy_global;
+  }
   error = pthread_mutex_init(&vm->eventLock, NULL);
   if (error != 0) {
-    goto destroy_global;
+    goto free_waiters;
   }
   error = pthread_mutex_init(&vm->queueLock, NULL);
   if (error != 0) {
@@ -171,12 +194,6 @@ int vm_init(struct VM *vm, int workerCount) {
   if (error != 0) {
     goto destroy_queue_lock;
   }
-
-  for (int i = 0; i < MAX_EVENT_WAITERS; i++) {
-    vm->fdWaiters[i] = (struct FdWaiter){.fd = -1, .nextFree = i + 1};
-  }
-  vm->freeFdWaiterHead = 0;
-  vm->fdWaiters[MAX_EVENT_WAITERS - 1].nextFree = -1;
 
   int initialized = 0;
   for (; initialized < workerCount; initialized++) {
@@ -196,6 +213,9 @@ destroy_queue_lock:
   pthread_mutex_destroy(&vm->queueLock);
 destroy_event_lock:
   pthread_mutex_destroy(&vm->eventLock);
+free_waiters:
+  free(vm->fdWaiters);
+  vm->fdWaiters = NULL;
 destroy_global:
   destroyRunQueue(&vm->globalQueue);
 close_epoll:
@@ -298,7 +318,7 @@ void vm_destroy(struct VM *vm) {
     worker_destroy(&vm->workers[i]);
   }
 
-  for (int i = 0; i < MAX_EVENT_WAITERS; i++) {
+  for (int i = 0; i < vm->fdWaiterCapacity; i++) {
     struct FdWaiter *waiter = &vm->fdWaiters[i];
     if (!waiter->active) {
       continue;
@@ -318,6 +338,9 @@ void vm_destroy(struct VM *vm) {
   free(vm->fdToWaiter);
   vm->fdToWaiter = NULL;
   vm->fdToWaiterSize = 0;
+  free(vm->fdWaiters);
+  vm->fdWaiters = NULL;
+  vm->fdWaiterCapacity = 0;
   vm->freeFdWaiterHead = -1;
 
   struct GreenThread *ready;
@@ -541,7 +564,7 @@ static void validateClosedFdsLocked(struct VM *vm) {
     return;
   }
   vm->nextFdValidationNs = nowNs + UINT64_C(100000000);
-  for (int i = 0; i < MAX_EVENT_WAITERS; i++) {
+  for (int i = 0; i < vm->fdWaiterCapacity; i++) {
     if (vm->fdWaiters[i].active && !vm->fdWaiters[i].ownsFd) {
       validateReadableWaiterLocked(vm, i);
     }
@@ -559,7 +582,7 @@ void vm_process_events(struct VM *vm) {
   for (int i = 0; i < readyCount; i++) {
     uint32_t index = (uint32_t)readyEvents[i].data.u64;
     uint32_t generation = (uint32_t)(readyEvents[i].data.u64 >> 32);
-    if (index >= (uint32_t)MAX_EVENT_WAITERS || !vm->fdWaiters[index].active ||
+    if (index >= (uint32_t)vm->fdWaiterCapacity || !vm->fdWaiters[index].active ||
         vm->fdWaiters[index].generation != generation) {
       continue;
     }
