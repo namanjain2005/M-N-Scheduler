@@ -52,6 +52,8 @@ struct GreenThread *gt_create(int id, GreenThreadFn fn, void *arg) {
   gt->arg = arg;
   gt->state = READY;
   atomic_init(&gt->queued, 0);
+  // A new, unscheduled thread has no running context to park.
+  atomic_init(&gt->parkHandoff, true);
   gt->stack_size = GT_DEFAULT_STACK_SIZE;
   gt->stack = malloc(gt->stack_size);
   if (!gt->stack) {
@@ -135,7 +137,9 @@ int gt_yield_and_wait(GreenThreadWaitRegistrar registrar, void *arg) {
     return -1;
   }
 
+  atomic_store_explicit(&gt->parkHandoff, false, memory_order_relaxed);
   if (registrar != NULL && registrar(worker->vm, gt, arg) != 0) {
+    atomic_store_explicit(&gt->parkHandoff, true, memory_order_relaxed);
     return -1;
   }
 

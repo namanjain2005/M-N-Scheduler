@@ -44,9 +44,11 @@ int vm_init(struct VM* vm, int workerCount);
 int vm_spawn(struct VM* vm, GreenThreadFn fn, void* arg);
 int vm_run(struct VM* vm);
 void vm_destroy(struct VM* vm);
+// Register an inactive context or call from its gt_yield_and_wait registrar.
 int vm_register_sleep(struct VM* vm, struct GreenThread* gt, int milliseconds);
 int vm_register_readable(struct VM* vm, struct GreenThread* gt, int fd);
 int vm_enqueue_ready_thread(struct VM* vm, struct GreenThread* gt);
+void vm_complete_park(struct VM* vm, struct GreenThread* gt);
 void vm_process_events(struct VM* vm);
 
 #endif

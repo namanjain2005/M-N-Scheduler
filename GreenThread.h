@@ -2,6 +2,7 @@
 #define GREEN_THREAD_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdatomic.h>
 #include <sys/types.h>
 #include <ucontext.h>
@@ -13,9 +14,7 @@ struct GreenThread;
 #define GT_DEFAULT_STACK_SIZE (64 * 1024)
 
 typedef void (*GreenThreadFn)(void* arg);
-//okay this just to do strategy pattern if you see many ways to register wait but our main
-//loop should not be worried it would get that dependency injected in it will just do it 
-//and btw this how you do strategy/DI in c
+// A failed registrar must leave the thread unregistered.
 typedef int (*GreenThreadWaitRegistrar)(struct VM* vm, struct GreenThread* gt, void* arg);
 
 enum GreenThreadState {
@@ -29,6 +28,7 @@ struct GreenThread {
     int id;
     enum GreenThreadState state;
     atomic_int queued;
+    atomic_bool parkHandoff;
     // struct GreenThread* next; i am using array then do i need this ? 
     void* stack; // stack mem
     size_t stack_size;

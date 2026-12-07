@@ -330,6 +330,86 @@ static void test_fd_waiter_capacity_and_slot_reuse(void){
     close(extraFds[1]);
 }
 
+struct EarlyWakeTask {
+    int readFd;
+    int completedWaits;
+};
+
+static int registerAndPollReadable(struct VM* vm, struct GreenThread* gt, void* arg){
+    struct EarlyWakeTask* task = arg;
+    if (vm_register_readable(vm, gt, task->readFd) != 0) {
+        return -1;
+    }
+
+    vm_process_events(vm);
+    CHECK_EQ_INT(activeFdWaiterCount(vm), 0);
+    CHECK(isRunQueueEmpty(&vm->globalQueue));
+    return 0;
+}
+
+static void waitOnReadyPipe(void* arg){
+    struct EarlyWakeTask* task = arg;
+    for (int i = 0; i < 2; i++) {
+        if (gt_yield_and_wait(registerAndPollReadable, task) == 0) {
+            task->completedWaits++;
+        }
+    }
+}
+
+static void checkDirectRunnerCompletesPark(struct VM* vm, int readFd){
+    struct EarlyWakeTask task = { .readFd = readFd };
+    struct GreenThread* gt = gt_create(1, waitOnReadyPipe, &task);
+    CHECK(gt != NULL);
+    if (gt == NULL) {
+        return;
+    }
+
+    struct Worker* worker = &vm->workers[0];
+    for (int i = 0; i < 2; i++) {
+        gt_run_on_worker(worker, gt);
+        struct GreenThread* ready = worker_find_runnable_thread(worker);
+        CHECK(ready == gt);
+        if (ready != gt) {
+            gt_destroy(gt);
+            return;
+        }
+    }
+    gt_run_on_worker(worker, gt);
+    CHECK_EQ_INT(task.completedWaits, 2);
+    CHECK_EQ_INT(gt->state, DONE);
+    CHECK(worker_get_current() == NULL);
+    gt_destroy(gt);
+}
+
+static void test_readiness_before_park_is_deferred_until_context_is_saved(void){
+    struct VM vm;
+    int fds[2];
+    int result = makePipe(fds);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        return;
+    }
+
+    result = vm_init(&vm, 1);
+    CHECK_EQ_INT(result, 0);
+    if (result == 0) {
+        // Leave the byte in the pipe so readiness arrives before both parks.
+        ssize_t bytesWritten = write(fds[1], "x", 1);
+        CHECK_EQ_INT(bytesWritten, 1);
+        if (bytesWritten == 1) {
+            struct EarlyWakeTask task = { .readFd = fds[0] };
+            CHECK(vm_spawn(&vm, waitOnReadyPipe, &task) > 0);
+            CHECK_EQ_INT(vm_run(&vm), 0);
+            CHECK_EQ_INT(task.completedWaits, 2);
+            CHECK(isRunQueueEmpty(&vm.globalQueue));
+            checkDirectRunnerCompletesPark(&vm, fds[0]);
+        }
+        vm_destroy(&vm);
+    }
+    close(fds[0]);
+    close(fds[1]);
+}
+
 struct IntegrationState {
     int readFd;
     int writeFd;
@@ -604,6 +684,7 @@ int main(void){
     RUN_TEST(test_register_sleep_accepts_zero_and_negative_delay);
     RUN_TEST(test_fd_waiter_table_grows_for_large_fd);
     RUN_TEST(test_fd_waiter_capacity_and_slot_reuse);
+    RUN_TEST(test_readiness_before_park_is_deferred_until_context_is_saved);
     RUN_TEST(test_vm_run_integrates_sleep_read_spawn_and_yield);
     RUN_TEST(test_vm_run_handles_many_simultaneous_fd_waits);
     RUN_TEST(test_run_queue_supports_chase_lev_push_pop_and_steal);

@@ -71,22 +71,7 @@ static void releaseFdWaiterLocked(struct VM *vm, int index) {
   vm->freeFdWaiterHead = index;
 }
 
-static int enqueueReadyThreadLocked(struct VM *vm, struct GreenThread *gt);
-
-static void wakeThread(struct VM *vm, struct GreenThread *gt) {
-  if (gt == NULL) {
-    return;
-  }
-
-  if (enqueueReadyThreadLocked(vm, gt) != 0) {
-    fprintf(stderr, "global run queue is full while waking gt %d\n", gt->id);
-    gt->state = DONE;
-    atomic_fetch_sub(&vm->activeThreadCount, 1);
-    gt_destroy(gt);
-  }
-}
-
-static int enqueueReadyThreadLocked(struct VM *vm, struct GreenThread *gt) {
+static int enqueueReadyThread(struct VM *vm, struct GreenThread *gt) {
   if (gt == NULL) {
     return -1;
   }
@@ -109,13 +94,28 @@ static int enqueueReadyThreadLocked(struct VM *vm, struct GreenThread *gt) {
   return 0;
 }
 
+void vm_complete_park(struct VM *vm, struct GreenThread *gt) {
+  // The scheduler arrives after saving the context, and the event handler
+  // arrives after consuming readiness. Only the second arrival can enqueue.
+  if (!atomic_exchange_explicit(&gt->parkHandoff, true, memory_order_acq_rel)) {
+    return;
+  }
+
+  if (enqueueReadyThread(vm, gt) != 0) {
+    fprintf(stderr, "global run queue is full while waking gt %d\n", gt->id);
+    gt->state = DONE;
+    atomic_fetch_sub(&vm->activeThreadCount, 1);
+    gt_destroy(gt);
+  }
+}
+
 int vm_enqueue_ready_thread(struct VM *vm, struct GreenThread *gt) {
   if (vm == NULL || gt == NULL) {
     return -1;
   }
 
   pthread_mutex_lock(&vm->eventLock);
-  int result = enqueueReadyThreadLocked(vm, gt);
+  int result = enqueueReadyThread(vm, gt);
   pthread_mutex_unlock(&vm->eventLock);
   return result;
 }
@@ -404,7 +404,7 @@ void vm_process_events(struct VM *vm) {
     }
 
     struct GreenThread *gt = vm->fdWaiters[waiterIndex].thread;
-    if (gt == NULL || gt->state != WAITING) {
+    if (gt == NULL) {
       continue;
     }
     int fd = vm->fdWaiters[waiterIndex].fd;
@@ -425,7 +425,7 @@ void vm_process_events(struct VM *vm) {
       close(fd);
     }
 
-    wakeThread(vm, gt);
+    vm_complete_park(vm, gt);
   }
   pthread_mutex_unlock(&vm->eventLock);
 }

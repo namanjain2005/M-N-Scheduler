@@ -84,12 +84,7 @@ struct GreenThread* worker_get_current_thread(const struct Worker* worker){
     return worker->current_thread;
 }
 
-void worker_run(struct Worker* worker, struct GreenThread* gt){
-    if (worker == NULL || gt == NULL) {
-        return;
-    }
-
-    current_worker = worker;
+static enum GreenThreadState worker_resume(struct Worker* worker, struct GreenThread* gt){
     worker_set_current_thread(worker, gt);
 
     if (gt->state != DONE) {
@@ -99,6 +94,25 @@ void worker_run(struct Worker* worker, struct GreenThread* gt){
             gt->state = DONE;
         }
     }
+
+    enum GreenThreadState state = gt->state;
+    worker_set_current_thread(worker, NULL);
+    if (state == WAITING) {
+        // Another worker can take ownership as soon as the context is queued.
+        vm_complete_park(worker->vm, gt);
+    }
+    return state;
+}
+
+void worker_run(struct Worker* worker, struct GreenThread* gt){
+    if (worker == NULL || gt == NULL) {
+        return;
+    }
+
+    struct Worker* previous = current_worker;
+    current_worker = worker;
+    worker_resume(worker, gt);
+    current_worker = previous;
 }
 
 static struct GreenThread* worker_steal_from_other(struct Worker* worker){
@@ -161,6 +175,7 @@ struct RunQueue* worker_choose_spawn_queue(struct VM* vm){
 
 void* worker_main(void* arg){
     struct Worker* worker = arg;
+    current_worker = worker;
 
     while (atomic_load(&worker->vm->activeThreadCount) > 0) {
         struct GreenThread* gt = worker_find_runnable_thread(worker);
@@ -170,12 +185,12 @@ void* worker_main(void* arg){
             continue;
         }
 
-        worker_run(worker, gt);
+        enum GreenThreadState state = worker_resume(worker, gt);
 
-        if (gt->state == DONE) {
+        if (state == DONE) {
             atomic_fetch_sub(&worker->vm->activeThreadCount, 1);
             gt_destroy(gt);
-        } else if (gt->state == READY) {
+        } else if (state == READY) {
             gt_mark_ready(gt);
 
             pthread_mutex_lock(&worker->vm->queueLock);
@@ -198,8 +213,6 @@ void* worker_main(void* arg){
                 gt_destroy(gt);
             }
         }
-
-        worker_set_current_thread(worker, NULL);
     }
 
     return NULL;
