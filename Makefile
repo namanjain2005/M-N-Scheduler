@@ -17,6 +17,7 @@ SRCS := $(APP_SRCS) $(RUNTIME_SRCS)
 APP_BIN := $(BIN_DIR)/mnscheduler
 TEST_BIN := $(BIN_DIR)/scheduler_tests
 BENCH_BIN := $(BIN_DIR)/scheduler_benchmark
+BENCH_FIB_N := 10
 APP_OBJS := $(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(APP_SRCS) $(RUNTIME_SRCS))
 TEST_OBJS := $(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(TEST_SRCS))
 BENCH_OBJS := $(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(BENCH_SRCS))
@@ -53,8 +54,8 @@ bench: $(BENCH_BIN)
 	./$(BENCH_BIN) pthread switch 32 1000
 	./$(BENCH_BIN) green sleep 128 1 4
 	./$(BENCH_BIN) pthread sleep 128 1
-	./$(BENCH_BIN) green fib 4 10 4
-	./$(BENCH_BIN) pthread fib 4 20
+	./$(BENCH_BIN) green fib 4 $(BENCH_FIB_N) 4
+	./$(BENCH_BIN) pthread fib 4 $(BENCH_FIB_N)
 	./$(BENCH_BIN) green io 8 64 4096 4
 	./$(BENCH_BIN) pthread io 8 64 4096
 
