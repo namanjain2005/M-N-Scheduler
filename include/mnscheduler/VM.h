@@ -1,8 +1,8 @@
 #ifndef VM_H
 #define VM_H
 
-#include "mnscheduler/RunQueue.h"
-#include "mnscheduler/Worker.h"
+#include "RunQueue.h"
+#include "Worker.h"
 #include <stdatomic.h>
 #include <pthread.h>
 #include <stdint.h>
