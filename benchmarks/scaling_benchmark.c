@@ -1,0 +1,427 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include "mnscheduler/VM.h"
+#include "benchmark_workloads.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/timerfd.h>
+#include <time.h>
+#include <unistd.h>
+
+enum Mode { SERIAL, GREEN, PTHREAD };
+enum { FIB_SPLIT_DEPTH = 6, FIB_SUBTREES = 1 << FIB_SPLIT_DEPTH };
+
+struct Work {
+    GreenThreadFn run;
+    void* jobs;
+    size_t jobSize;
+    int count;
+    atomic_uint next;
+};
+
+static void* jobAt(const struct Work* work, unsigned int index){
+    return (char*)work->jobs + index * work->jobSize;
+}
+
+static void* runNativeWorker(void* arg){
+    struct Work* work = arg;
+    unsigned int index;
+    while ((index = atomic_fetch_add_explicit(&work->next, 1, memory_order_relaxed))
+           < (unsigned int)work->count) {
+        work->run(jobAt(work, index));
+    }
+    return NULL;
+}
+
+static bool runNative(struct Work* work, int workers){
+    pthread_t* threads = calloc((size_t)workers, sizeof(*threads));
+    if (threads == NULL) {
+        return false;
+    }
+    atomic_init(&work->next, 0);
+    int started = 0;
+    for (; started < workers; started++) {
+        int error = pthread_create(&threads[started], NULL, runNativeWorker, work);
+        if (error != 0) {
+            fprintf(stderr, "pthread_create: %s\n", strerror(error));
+            break;
+        }
+    }
+    for (int i = 0; i < started; i++) {
+        if (pthread_join(threads[i], NULL) != 0) {
+            abort();
+        }
+    }
+    free(threads);
+    return started == workers;
+}
+
+static bool runGreen(struct Work* work, int workers){
+    struct VM vm;
+    if (vm_init(&vm, workers) != 0) {
+        perror("vm_init");
+        return false;
+    }
+    for (int i = 0; i < work->count; i++) {
+        if (vm_spawn(&vm, work->run, jobAt(work, (unsigned int)i)) < 0) {
+            perror("vm_spawn");
+            vm_destroy(&vm);
+            return false;
+        }
+    }
+    bool ok = vm_run(&vm) == 0;
+    if (!ok) {
+        perror("vm_run");
+    }
+    vm_destroy(&vm);
+    return ok;
+}
+
+static bool runWork(enum Mode mode, struct Work* work, int workers){
+    return mode == GREEN ? runGreen(work, workers) : runNative(work, workers);
+}
+
+static uint64_t nowNs(clockid_t clock){
+    struct timespec now;
+    if (clock_gettime(clock, &now) != 0) {
+        perror("clock_gettime");
+        exit(EXIT_FAILURE);
+    }
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+}
+
+static double milliseconds(uint64_t ns){
+    return (double)ns / 1000000.0;
+}
+
+struct FibJob {
+    int n;
+    uint64_t result;
+};
+
+static uint64_t fibonacciDfs(int n){
+    if (n < 2) {
+        return (uint64_t)n;
+    }
+    return fibonacciDfs(n - 1) + fibonacciDfs(n - 2);
+}
+
+static int splitFibonacci(struct FibJob* jobs, int n, int depth){
+    if (depth == 0 || n < 2) {
+        jobs[0].n = n;
+        return 1;
+    }
+    int left = splitFibonacci(jobs, n - 1, depth - 1);
+    return left + splitFibonacci(jobs + left, n - 2, depth - 1);
+}
+
+static void runFibJob(void* arg){
+    struct FibJob* job = arg;
+    job->result = fibonacciDfs(job->n);
+}
+
+static int benchmarkFibonacci(enum Mode mode, int n, int workers){
+    struct FibJob jobs[FIB_SUBTREES] = {0};
+    int count = mode == SERIAL ? 1 : splitFibonacci(jobs, n, FIB_SPLIT_DEPTH);
+    if (mode == SERIAL) {
+        jobs[0].n = n;
+    }
+    struct Work work = { .run = runFibJob, .jobs = jobs, .jobSize = sizeof(*jobs), .count = count };
+    uint64_t cpuStart = nowNs(CLOCK_PROCESS_CPUTIME_ID);
+    uint64_t start = nowNs(CLOCK_MONOTONIC);
+    if (mode == SERIAL) {
+        runFibJob(jobs);
+    } else if (!runWork(mode, &work, workers)) {
+        return 1;
+    }
+    uint64_t elapsed = nowNs(CLOCK_MONOTONIC) - start;
+    uint64_t cpu = nowNs(CLOCK_PROCESS_CPUTIME_ID) - cpuStart;
+
+    uint64_t result = 0;
+    for (int i = 0; i < count; i++) {
+        if (jobs[i].result != benchmark_fib(jobs[i].n)) {
+            fprintf(stderr, "Fibonacci subtree %d produced an incorrect result\n", i);
+            return 1;
+        }
+        result += jobs[i].result;
+    }
+    if (result != benchmark_fib(n)) {
+        fprintf(stderr, "Fibonacci checksum mismatch\n");
+        return 1;
+    }
+    printf("elapsed_ms=%.6f cpu_ms=%.6f checksum=%" PRIu64 " subtrees=%d\n",
+           milliseconds(elapsed), milliseconds(cpu), result, count);
+    return 0;
+}
+
+struct IoLane {
+    int client;
+    int server;
+    int timer;
+    unsigned char request;
+    bool green;
+    uint64_t* latency;
+    int count;
+};
+
+struct IoServer {
+    struct IoLane* lanes;
+    struct pollfd* fds;
+    int count;
+    int requests;
+    struct itimerspec delay;
+    int peakPending;
+    bool completed;
+};
+
+static ssize_t readNative(int fd, void* data, size_t size){
+    ssize_t result;
+    do {
+        result = read(fd, data, size);
+    } while (result < 0 && errno == EINTR);
+    return result;
+}
+
+static bool sendByte(int fd, unsigned char value){
+    ssize_t result;
+    do {
+        result = send(fd, &value, sizeof(value), MSG_NOSIGNAL);
+    } while (result < 0 && errno == EINTR);
+    return result == sizeof(value);
+}
+
+static void runIoLane(void* arg){
+    struct IoLane* lane = arg;
+    for (int i = 0; i < lane->count; i++) {
+        unsigned char sent = (unsigned char)i;
+        unsigned char received = 0;
+        uint64_t start = nowNs(CLOCK_MONOTONIC);
+        if (!sendByte(lane->client, sent)) {
+            break;
+        }
+        ssize_t bytes = lane->green ? gt_read(lane->client, &received, sizeof(received))
+                                    : readNative(lane->client, &received, sizeof(received));
+        if (bytes != sizeof(received) || received != sent) {
+            break;
+        }
+        lane->latency[i] = nowNs(CLOCK_MONOTONIC) - start;
+    }
+    if (lane->latency[lane->count - 1] == 0) {
+        shutdown(lane->client, SHUT_RDWR);
+    }
+}
+
+static bool serveRequests(struct IoServer* server){
+    int replied = 0;
+    int pending = 0;
+    while (replied < server->requests) {
+        int ready = poll(server->fds, (nfds_t)server->count * 2, -1);
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready < 0) {
+            perror("poll");
+            return false;
+        }
+        for (int i = 0; i < server->count; i++) {
+            struct IoLane* lane = &server->lanes[i];
+            short socketEvents = server->fds[2 * i].revents;
+            short timerEvents = server->fds[2 * i + 1].revents;
+            if ((socketEvents | timerEvents) & (POLLERR | POLLHUP | POLLNVAL)) {
+                return false;
+            }
+            if (socketEvents & POLLIN) {
+                if (readNative(lane->server, &lane->request, sizeof(lane->request)) != sizeof(lane->request)
+                    || timerfd_settime(lane->timer, 0, &server->delay, NULL) != 0) {
+                    return false;
+                }
+                pending++;
+                if (pending > server->peakPending) {
+                    server->peakPending = pending;
+                }
+            }
+            if (timerEvents & POLLIN) {
+                uint64_t expirations;
+                if (readNative(lane->timer, &expirations, sizeof(expirations)) != sizeof(expirations)
+                    || !sendByte(lane->server, lane->request)) {
+                    return false;
+                }
+                pending--;
+                replied++;
+            }
+        }
+    }
+    return true;
+}
+
+static void* runIoServer(void* arg){
+    struct IoServer* server = arg;
+    server->completed = serveRequests(server);
+    if (!server->completed) {
+        for (int i = 0; i < server->count; i++) {
+            shutdown(server->lanes[i].server, SHUT_RDWR);
+        }
+    }
+    return NULL;
+}
+
+static bool openIoLane(struct IoLane* lane){
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) != 0) {
+        perror("socketpair");
+        return false;
+    }
+    lane->client = sockets[0];
+    lane->server = sockets[1];
+    if (lane->green && fcntl(lane->client, F_SETFL, O_NONBLOCK) != 0) {
+        perror("fcntl");
+    } else {
+        lane->timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
+        if (lane->timer >= 0) {
+            return true;
+        }
+        perror("timerfd_create");
+    }
+    close(lane->client);
+    close(lane->server);
+    return false;
+}
+
+static bool timeIo(struct IoServer* server, enum Mode mode, int workers, uint64_t* elapsed){
+    pthread_t responder;
+    uint64_t start = nowNs(CLOCK_MONOTONIC);
+    int error = pthread_create(&responder, NULL, runIoServer, server);
+    if (error != 0) {
+        fprintf(stderr, "pthread_create: %s\n", strerror(error));
+        return false;
+    }
+    struct Work work = {
+        .run = runIoLane, .jobs = server->lanes, .jobSize = sizeof(*server->lanes), .count = server->count,
+    };
+    bool ok = runWork(mode, &work, workers);
+    if (!ok) {
+        for (int i = 0; i < server->count; i++) {
+            shutdown(server->lanes[i].client, SHUT_RDWR);
+        }
+    }
+    if (pthread_join(responder, NULL) != 0) {
+        abort();
+    }
+    *elapsed = nowNs(CLOCK_MONOTONIC) - start;
+    return ok && server->completed;
+}
+
+static int compareLatency(const void* a, const void* b){
+    uint64_t left = *(const uint64_t*)a;
+    uint64_t right = *(const uint64_t*)b;
+    return (left > right) - (left < right);
+}
+
+static int benchmarkIo(enum Mode mode, int requests, int concurrency, int delayMs, int workers){
+    struct IoLane* lanes = calloc((size_t)concurrency, sizeof(*lanes));
+    struct pollfd* fds = calloc(2 * (size_t)concurrency, sizeof(*fds));
+    uint64_t* latency = calloc((size_t)requests, sizeof(*latency));
+    int status = 1;
+    int opened = 0;
+    if (lanes == NULL || fds == NULL || latency == NULL) {
+        perror("calloc");
+        goto cleanup;
+    }
+    int offset = 0;
+    for (; opened < concurrency; opened++) {
+        struct IoLane* lane = &lanes[opened];
+        lane->green = mode == GREEN;
+        lane->count = requests / concurrency + (opened < requests % concurrency);
+        lane->latency = latency + offset;
+        offset += lane->count;
+        if (!openIoLane(lane)) {
+            goto cleanup;
+        }
+        fds[2 * opened] = (struct pollfd){.fd = lane->server, .events = POLLIN};
+        fds[2 * opened + 1] = (struct pollfd){.fd = lane->timer, .events = POLLIN};
+    }
+
+    struct IoServer server = {
+        .lanes = lanes, .fds = fds, .count = concurrency, .requests = requests,
+        .delay.it_value = {delayMs / 1000, (long)(delayMs % 1000) * 1000000L},
+    };
+    uint64_t elapsed;
+    uint64_t cpuStart = nowNs(CLOCK_PROCESS_CPUTIME_ID);
+    if (!timeIo(&server, mode, workers, &elapsed)) {
+        fprintf(stderr, "I/O benchmark stopped before all requests received replies\n");
+        goto cleanup;
+    }
+    uint64_t cpu = nowNs(CLOCK_PROCESS_CPUTIME_ID) - cpuStart;
+    qsort(latency, (size_t)requests, sizeof(*latency), compareLatency);
+    if (latency[0] == 0) {
+        fprintf(stderr, "I/O benchmark is missing request latencies\n");
+        goto cleanup;
+    }
+    size_t p95 = (size_t)requests - (size_t)requests / 20 - 1;
+    printf("elapsed_ms=%.6f cpu_ms=%.6f requests=%d peak_pending=%d p95_ms=%.6f\n",
+           milliseconds(elapsed), milliseconds(cpu), requests, server.peakPending,
+           milliseconds(latency[p95]));
+    status = 0;
+
+cleanup:
+    for (int i = 0; i < opened; i++) {
+        close(lanes[i].timer);
+        close(lanes[i].server);
+        close(lanes[i].client);
+    }
+    free(latency);
+    free(fds);
+    free(lanes);
+    return status;
+}
+
+static int positiveInt(const char* text){
+    char* end;
+    errno = 0;
+    long value = strtol(text, &end, 10);
+    return errno == 0 && end != text && *end == '\0' && value > 0 && value <= INT_MAX
+        ? (int)value : 0;
+}
+
+int main(int argc, char** argv){
+    if (argc == 2 && strcmp(argv[1], "limits") == 0) {
+        printf("workers=%d concurrency=%d\n", MAX_WORKERS, MAX_EVENT_WAITERS);
+        return 0;
+    }
+    if (argc >= 3) {
+        enum Mode mode = strcmp(argv[2], "green") == 0 ? GREEN
+                         : strcmp(argv[2], "pthread") == 0 ? PTHREAD : SERIAL;
+        if (argc == 5 && strcmp(argv[1], "fib") == 0) {
+            int n = positiveInt(argv[3]);
+            int workers = positiveInt(argv[4]);
+            if (n > 0 && n <= 93 && workers > 0 && workers <= MAX_WORKERS
+                && (mode != SERIAL || (strcmp(argv[2], "serial") == 0 && workers == 1))) {
+                return benchmarkFibonacci(mode, n, workers);
+            }
+        }
+        if (argc == 7 && strcmp(argv[1], "io") == 0 && mode != SERIAL) {
+            int requests = positiveInt(argv[3]);
+            int concurrency = positiveInt(argv[4]);
+            int delayMs = positiveInt(argv[5]);
+            int workers = positiveInt(argv[6]);
+            if (concurrency > 0 && concurrency <= requests && concurrency <= MAX_EVENT_WAITERS
+                && delayMs > 0 && workers > 0
+                && (mode == GREEN ? workers <= MAX_WORKERS : workers == concurrency)) {
+                return benchmarkIo(mode, requests, concurrency, delayMs, workers);
+            }
+        }
+    }
+    fprintf(stderr, "usage: %s fib serial|green|pthread n workers\n"
+                    "       %s io green|pthread requests concurrency delay_ms workers\n", argv[0], argv[0]);
+    return 2;
+}

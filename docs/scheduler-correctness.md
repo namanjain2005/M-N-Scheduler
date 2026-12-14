@@ -11,7 +11,7 @@ deques, the shared FIFO, and the scheduler transitions that connect them.
   creating workers, and each worker passes through it before dispatching.
   An external `vm_spawn()` that observes `VM_RUNNING` under the lock
   submits to the shared queue. The manual runner is for a quiescent VM.
-  [VM.c](../src/VM.c#L205) · [Worker.c](../src/Worker.c#L197)
+  [VM.c](../src/VM.c#L296) · [Worker.c](../src/Worker.c#L207)
 - `lifecycleLock` protects external admission and lifecycle transitions.
   `GlobalRunQueue` has its own mutex for the shared ring and overflow list.
   External admission can acquire the queue mutex while holding
@@ -124,8 +124,8 @@ For one park, define two completion events. **S** is the scheduler reaching
 registration and recording readiness or an error. A successfully registered
 wait has at most one E because detachment clears the active slot under
 `eventLock` and later deliveries must match both active slot and generation.
-The worker has one S for that park. [Worker.c](../src/Worker.c#L93) ·
-[VM.c](../src/VM.c#L396) · [VM.c](../src/VM.c#L569)
+The worker has one S for that park. [Worker.c](../src/Worker.c#L92) ·
+[VM.c](../src/VM.c#L506) · [VM.c](../src/VM.c#L679)
 
 The running green thread initializes `parkHandoff` to false before it
 registers. Each arrival exchanges true into the flag. The atomic exchanges
@@ -146,7 +146,7 @@ handler's acquire exchange. If the event arrives first, its release exchange
 publishes the event result to the scheduler's acquire exchange. The publisher
 sets `READY` before enqueue. The shared queue's unlock and the claimant's
 lock acquisition carry the saved context and event result to the next
-worker. [VM.c](../src/VM.c#L93) · [GreenThread.c](../src/GreenThread.c#L140) ·
+worker. [VM.c](../src/VM.c#L152) · [GreenThread.c](../src/GreenThread.c#L140) ·
 [GlobalRunQueue.c](../src/GlobalRunQueue.c#L44) ·
 [C11 draft N1570 §7.17.3](https://www.sigbus.info/n1570#7.17.3)
 
@@ -156,12 +156,12 @@ active registration or follows an E that already acted as the first arrival.
 After rollback, the active record is gone and neither branch has assigned
 publication rights. The calling green thread is still running and returns
 the original error. [GreenThread.c](../src/GreenThread.c#L162) ·
-[VM.c](../src/VM.c#L505)
+[VM.c](../src/VM.c#L615)
 
 The generation check assumes an old kernel event cannot survive until the
 same slot reuses the same 32-bit generation. The counter and this bound are
-part of the event identity contract. [VM.c](../src/VM.c#L351) ·
-[VM.c](../src/VM.c#L569)
+part of the event identity contract. [VM.c](../src/VM.c#L450) ·
+[VM.c](../src/VM.c#L679)
 
 ## 4. A full ready ring cannot discard an admitted task
 
@@ -188,7 +188,7 @@ transfer. Each extra entry leaves the FIFO before the caller publishes it
 through an ordinary local push. The scheduler uses single-entry claims
 for the shared queue. Its batch-steal path targets other workers' local
 deques. [GlobalRunQueue.c](../src/GlobalRunQueue.c#L96) ·
-[Worker.c](../src/Worker.c#L126)
+[Worker.c](../src/Worker.c#L125)
 
 Each wakeup with a publication right and each yielded task that cannot rejoin
 its local queue has one of these two insertion paths. Overflow uses the
@@ -198,7 +198,7 @@ during a run use the same shared path.
 A spawn to a local deque can return `EAGAIN` when its capacity check sees
 a full deque. In that case, the enqueue writes no slot and spawn rolls back
 its active count reservation before returning. [GlobalRunQueue.c](../src/GlobalRunQueue.c#L44) ·
-[VM.c](../src/VM.c#L195) · [Worker.c](../src/Worker.c#L217)
+[VM.c](../src/VM.c#L286) · [Worker.c](../src/Worker.c#L242)
 
 ## 5. A submission cannot slip past the idle shutdown decision
 
@@ -226,7 +226,7 @@ run state after acquiring that lock. If a creation fails, the state is
 `VM_STOPPING` before any worker gets past the gate, so none dispatches.
 Each started worker decrements `liveWorkers` under the lock on exit.
 `vm_run()` waits for zero and attempts every corresponding join before
-returning. [VM.c](../src/VM.c#L253) · [Worker.c](../src/Worker.c#L197)
+returning. [VM.c](../src/VM.c#L348) · [Worker.c](../src/Worker.c#L207)
 
 ## 6. A busy local queue cannot suppress global checks indefinitely
 
@@ -242,9 +242,33 @@ global entries ahead and a worker keeps making completed searches, at most
 `61 × (k + 1)` of that worker's subsequent searches are needed to select the
 item or have another worker select it first. The bound is in scheduler
 searches. A cooperative task can occupy its worker until it yields, parks,
-or returns. [Worker.c](../src/Worker.c#L140)
+or returns. [Worker.c](../src/Worker.c#L143)
 
-## 7. Verification
+## 7. An empty queue scan can safely block
+
+A worker first looks for ready I/O without blocking, then checks its local
+deque, the global queue, and peer deques. After an empty scan, it snapshots
+`workGeneration` under `idleLock`, checks for shutdown, and scans the queues
+again. Notifications completed before the snapshot order their queue
+publications before the second scan. A later notification either changes the
+generation before the worker enters the wait or wakes it after it has parked.
+[Worker.c](../src/Worker.c)
+
+One idle worker at a time owns the blocking `epoll_wait`. Its peers park on
+the idle condition variable. Work publications signal available peers and
+interrupt the poller through an `eventfd` if more workers are needed. The
+poller stays in that role when peers can run the whole ready batch. If it
+returns to dispatch while I/O is pending, it signals a peer to take over.
+The shutdown transition wakes both kinds of sleepers. [VM.c](../src/VM.c)
+
+The poller holds neither `idleLock` nor `eventLock` during `epoll_wait`. Event
+consumption still checks the waiter generation under `eventLock` and uses the
+same park handoff. While caller-owned readable FDs are registered, the poller
+wakes periodically to validate raw closes. Registering the first readable FD
+interrupts an indefinite wait so the poller can apply that timeout.
+[VM.c](../src/VM.c)
+
+## 8. Verification
 
 The [probe driver](../tests/run_queue_probes.c) compiles the production deque
 with pause points that are disabled in a regular build. Pthreads and

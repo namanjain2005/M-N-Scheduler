@@ -7,7 +7,9 @@
 #include <pthread.h>
 #include <stdint.h>
 
-#define MAX_WORKERS 4 // 4 worker threads for now; make this dynamic later.
+#ifndef MAX_WORKERS
+#define MAX_WORKERS 4
+#endif
 #define MAX_EVENT_WAITERS 256
 
 struct VM;
@@ -27,12 +29,21 @@ enum VMRunState { VM_IDLE, VM_STARTING, VM_RUNNING, VM_STOPPING };
 struct VM {
     int workerCount;
     int epollFd;
+    int wakeFd;
     int freeFdWaiterHead;
     int* fdToWaiter;
     int fdToWaiterSize;
     struct Worker workers[MAX_WORKERS];
     struct GlobalRunQueue globalQueue;
     pthread_mutex_t eventLock;
+    pthread_mutex_t idleLock;
+    pthread_cond_t idleWorkers;
+    uint64_t workGeneration; // Protected by idleLock.
+    int parkedWorkers; // Protected by idleLock.
+    int notifiedWorkers; // Condition notifications awaiting a parked worker.
+    bool pollerNotified; // Protected by idleLock.
+    bool pollerHasWork; // Protected by idleLock.
+    atomic_bool blockingPoller; // Changes under idleLock.
     // Serializes external admission and VM lifecycle transitions.
     pthread_mutex_t lifecycleLock;
     pthread_cond_t workersExited;
@@ -61,5 +72,9 @@ int vm_close_fd(struct VM* vm, int fd);
 int vm_enqueue_ready_thread(struct VM* vm, struct GreenThread* gt);
 void vm_complete_park(struct VM* vm, struct GreenThread* gt);
 void vm_process_events(struct VM* vm);
+uint64_t vm_work_generation(struct VM* vm);
+bool vm_wait_for_work(struct VM* vm, uint64_t generation);
+void vm_handoff_poller(struct VM* vm);
+void vm_notify_work(struct VM* vm, bool all);
 
 #endif

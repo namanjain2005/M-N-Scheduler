@@ -13,9 +13,58 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
+
+#define WAKE_EVENT UINT64_MAX
+#define FD_VALIDATION_INTERVAL_MS 100
+
+static void wakeBlockingPollerLocked(struct VM *vm, bool hasWork) {
+  if (!atomic_load_explicit(&vm->blockingPoller, memory_order_relaxed)) {
+    return;
+  }
+  vm->pollerHasWork |= hasWork;
+  if (!vm->pollerNotified) {
+    int result;
+    do {
+      result = eventfd_write(vm->wakeFd, 1);
+    } while (result == -1 && errno == EINTR);
+    vm->pollerNotified = result == 0 || errno == EAGAIN;
+  }
+}
+
+static int signalParkedWorkersLocked(struct VM *vm, int count) {
+  int signaled = 0;
+  while (signaled < count && vm->notifiedWorkers < vm->parkedWorkers) {
+    pthread_cond_signal(&vm->idleWorkers);
+    vm->notifiedWorkers++;
+    signaled++;
+  }
+  return signaled;
+}
+
+static void notifyReadyWork(struct VM *vm, int count) {
+  pthread_mutex_lock(&vm->idleLock);
+  vm->workGeneration++;
+  if (signalParkedWorkersLocked(vm, count) < count) {
+    wakeBlockingPollerLocked(vm, true);
+  }
+  pthread_mutex_unlock(&vm->idleLock);
+}
+
+void vm_notify_work(struct VM *vm, bool all) {
+  if (all) {
+    pthread_mutex_lock(&vm->idleLock);
+    vm->workGeneration++;
+    pthread_cond_broadcast(&vm->idleWorkers);
+    wakeBlockingPollerLocked(vm, true);
+    pthread_mutex_unlock(&vm->idleLock);
+  } else {
+    notifyReadyWork(vm, 1);
+  }
+}
 
 static int ensureFdTableCapacity(struct VM *vm, int fd) {
   if (fd < vm->fdToWaiterSize) {
@@ -90,14 +139,27 @@ static void releaseFdWaiterLocked(struct VM *vm, int index) {
   vm->freeFdWaiterHead = index;
 }
 
-void vm_complete_park(struct VM *vm, struct GreenThread *gt) {
+static bool enqueueReadyThread(struct VM *vm, struct GreenThread *gt) {
+  int expectedQueued = 0;
+  if (!atomic_compare_exchange_strong(&gt->queued, &expectedQueued, 1)) {
+    return false;
+  }
+  gt_mark_ready(gt);
+  enqueueGlobalRunQueue(&vm->globalQueue, gt);
+  return true;
+}
+
+static bool completePark(struct VM *vm, struct GreenThread *gt) {
   // The scheduler arrives after saving the context, and the event handler
   // arrives after consuming readiness. Only the second arrival can enqueue.
-  if (!atomic_exchange_explicit(&gt->parkHandoff, true, memory_order_acq_rel)) {
-    return;
-  }
+  return atomic_exchange_explicit(&gt->parkHandoff, true, memory_order_acq_rel) &&
+         enqueueReadyThread(vm, gt);
+}
 
-  vm_enqueue_ready_thread(vm, gt);
+void vm_complete_park(struct VM *vm, struct GreenThread *gt) {
+  if (completePark(vm, gt)) {
+    vm_notify_work(vm, false);
+  }
 }
 
 int vm_enqueue_ready_thread(struct VM *vm, struct GreenThread *gt) {
@@ -105,10 +167,8 @@ int vm_enqueue_ready_thread(struct VM *vm, struct GreenThread *gt) {
     return -1;
   }
 
-  int expectedQueued = 0;
-  if (atomic_compare_exchange_strong(&gt->queued, &expectedQueued, 1)) {
-    gt_mark_ready(gt);
-    return enqueueGlobalRunQueue(&vm->globalQueue, gt);
+  if (enqueueReadyThread(vm, gt)) {
+    vm_notify_work(vm, false);
   }
   return 0;
 }
@@ -127,6 +187,12 @@ int vm_init(struct VM *vm, int workerCount) {
   vm->fdWaiterCapacity = 0;
   vm->readableWaiterCount = 0;
   vm->nextFdValidationNs = 0;
+  vm->workGeneration = 0;
+  vm->parkedWorkers = 0;
+  vm->notifiedWorkers = 0;
+  vm->pollerNotified = false;
+  vm->pollerHasWork = false;
+  atomic_init(&vm->blockingPoller, false);
   atomic_init(&vm->runState, VM_IDLE);
   vm->liveWorkers = 0;
   atomic_init(&vm->nextThreadId, 1);
@@ -140,10 +206,20 @@ int vm_init(struct VM *vm, int workerCount) {
     return -1;
   }
 
-  int error = 0;
+  vm->wakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  int error = errno;
+  if (vm->wakeFd == -1) {
+    goto close_epoll;
+  }
+  struct epoll_event wake = {.events = EPOLLIN, .data.u64 = WAKE_EVENT};
+  if (epoll_ctl(vm->epollFd, EPOLL_CTL_ADD, vm->wakeFd, &wake) != 0) {
+    error = errno;
+    goto close_wake;
+  }
+
   if (initGlobalRunQueue(&vm->globalQueue, MAX_QUEUE_SIZE) != 0) {
     error = errno;
-    goto close_epoll;
+    goto close_wake;
   }
   if (growFdWaiters(vm) != 0) {
     error = errno;
@@ -153,9 +229,17 @@ int vm_init(struct VM *vm, int workerCount) {
   if (error != 0) {
     goto free_waiters;
   }
-  error = pthread_mutex_init(&vm->lifecycleLock, NULL);
+  error = pthread_mutex_init(&vm->idleLock, NULL);
   if (error != 0) {
     goto destroy_event_lock;
+  }
+  error = pthread_cond_init(&vm->idleWorkers, NULL);
+  if (error != 0) {
+    goto destroy_idle_lock;
+  }
+  error = pthread_mutex_init(&vm->lifecycleLock, NULL);
+  if (error != 0) {
+    goto destroy_idle_workers;
   }
   error = pthread_cond_init(&vm->workersExited, NULL);
   if (error != 0) {
@@ -178,6 +262,10 @@ destroy_workers:
   pthread_cond_destroy(&vm->workersExited);
 destroy_lifecycle_lock:
   pthread_mutex_destroy(&vm->lifecycleLock);
+destroy_idle_workers:
+  pthread_cond_destroy(&vm->idleWorkers);
+destroy_idle_lock:
+  pthread_mutex_destroy(&vm->idleLock);
 destroy_event_lock:
   pthread_mutex_destroy(&vm->eventLock);
 free_waiters:
@@ -185,6 +273,9 @@ free_waiters:
   vm->fdWaiters = NULL;
 destroy_global:
   destroyGlobalRunQueue(&vm->globalQueue);
+close_wake:
+  close(vm->wakeFd);
+  vm->wakeFd = -1;
 close_epoll:
   close(vm->epollFd);
   vm->epollFd = -1;
@@ -222,6 +313,9 @@ int vm_spawn(struct VM *vm, GreenThreadFn fn, void *arg) {
   if (local && atomic_load_explicit(&vm->runState, memory_order_acquire) == VM_RUNNING) {
     // The running parent is already counted, so idle shutdown cannot win.
     error = vm_admit_local(vm, current, gt);
+    if (error == 0) {
+      vm_notify_work(vm, false);
+    }
   } else {
     pthread_mutex_lock(&vm->lifecycleLock);
     enum VMRunState state = atomic_load_explicit(&vm->runState, memory_order_relaxed);
@@ -239,6 +333,7 @@ int vm_spawn(struct VM *vm, GreenThreadFn fn, void *arg) {
     } else {
       atomic_fetch_add_explicit(&vm->activeThreadCount, 1, memory_order_relaxed);
       enqueueGlobalRunQueue(&vm->globalQueue, gt);
+      vm_notify_work(vm, false);
     }
     pthread_mutex_unlock(&vm->lifecycleLock);
   }
@@ -326,6 +421,8 @@ void vm_destroy(struct VM *vm) {
     }
   }
 
+  close(vm->wakeFd);
+  vm->wakeFd = -1;
   close(vm->epollFd);
   vm->epollFd = -1;
   free(vm->fdToWaiter);
@@ -345,6 +442,8 @@ void vm_destroy(struct VM *vm) {
   destroyGlobalRunQueue(&vm->globalQueue);
   pthread_cond_destroy(&vm->workersExited);
   pthread_mutex_destroy(&vm->lifecycleLock);
+  pthread_cond_destroy(&vm->idleWorkers);
+  pthread_mutex_destroy(&vm->idleLock);
   pthread_mutex_destroy(&vm->eventLock);
 }
 
@@ -385,7 +484,18 @@ static int registerFdWaiterLocked(struct VM *vm, struct GreenThread *gt, int fd,
   if (!ownsFd) {
     vm->readableWaiterCount++;
   }
-  atomic_fetch_add_explicit(&vm->eventWaiterCount, 1, memory_order_release);
+  int previous = atomic_fetch_add_explicit(&vm->eventWaiterCount, 1, memory_order_release);
+  bool firstReadable = !ownsFd && vm->readableWaiterCount == 1;
+  if (previous == 0 || firstReadable) {
+    pthread_mutex_lock(&vm->idleLock);
+    if (!atomic_load_explicit(&vm->blockingPoller, memory_order_relaxed)) {
+      signalParkedWorkersLocked(vm, 1);
+    } else if (firstReadable) {
+      // A poller waiting indefinitely must start checking for raw closes.
+      wakeBlockingPollerLocked(vm, false);
+    }
+    pthread_mutex_unlock(&vm->idleLock);
+  }
   return 0;
 }
 
@@ -558,7 +668,7 @@ static void validateClosedFdsLocked(struct VM *vm) {
   if (nowNs < vm->nextFdValidationNs) {
     return;
   }
-  vm->nextFdValidationNs = nowNs + UINT64_C(100000000);
+  vm->nextFdValidationNs = nowNs + FD_VALIDATION_INTERVAL_MS * UINT64_C(1000000);
   for (int i = 0; i < vm->fdWaiterCapacity; i++) {
     if (vm->fdWaiters[i].active && !vm->fdWaiters[i].ownsFd) {
       validateReadableWaiterLocked(vm, i);
@@ -566,27 +676,135 @@ static void validateClosedFdsLocked(struct VM *vm) {
   }
 }
 
+static int processReadyEventsLocked(struct VM *vm, const struct epoll_event *events,
+                                    int readyCount) {
+  int queued = 0;
+  for (int i = 0; i < readyCount; i++) {
+    uint64_t event = events[i].data.u64;
+    if (event == WAKE_EVENT) {
+      continue;
+    }
+    uint32_t index = (uint32_t)event;
+    uint32_t generation = (uint32_t)(event >> 32);
+    if (index >= (uint32_t)vm->fdWaiterCapacity || !vm->fdWaiters[index].active ||
+        vm->fdWaiters[index].generation != generation) {
+      continue;
+    }
+    struct GreenThread *gt = detachFdWaiterLocked(vm, (int)index, true, 0);
+    queued += completePark(vm, gt);
+  }
+  // Linux can remove a raw-closed descriptor without reporting readiness.
+  validateClosedFdsLocked(vm);
+  return queued;
+}
+
 void vm_process_events(struct VM *vm) {
   if (vm == NULL || atomic_load_explicit(&vm->eventWaiterCount, memory_order_acquire) == 0 ||
+      atomic_load_explicit(&vm->blockingPoller, memory_order_relaxed) ||
       pthread_mutex_trylock(&vm->eventLock) != 0) {
     return;
   }
+  struct epoll_event readyEvents[MAX_EVENT_WAITERS];
+  int readyCount = epoll_wait(vm->epollFd, readyEvents, MAX_EVENT_WAITERS, 0);
+  int queued = processReadyEventsLocked(vm, readyEvents, readyCount);
+  pthread_mutex_unlock(&vm->eventLock);
+  if (queued > 0) {
+    notifyReadyWork(vm, queued);
+  }
+}
+
+uint64_t vm_work_generation(struct VM *vm) {
+  pthread_mutex_lock(&vm->idleLock);
+  uint64_t generation = vm->workGeneration;
+  pthread_mutex_unlock(&vm->idleLock);
+  return generation;
+}
+
+static int waitForEvents(struct VM *vm) {
+  pthread_mutex_lock(&vm->eventLock);
+  int timeout = vm->readableWaiterCount > 0 ? FD_VALIDATION_INTERVAL_MS : -1;
+  pthread_mutex_unlock(&vm->eventLock);
 
   struct epoll_event readyEvents[MAX_EVENT_WAITERS];
-  if (atomic_load_explicit(&vm->eventWaiterCount, memory_order_relaxed) > 0) {
-    int readyCount = epoll_wait(vm->epollFd, readyEvents, MAX_EVENT_WAITERS, 0);
-    for (int i = 0; i < readyCount; i++) {
-      uint32_t index = (uint32_t)readyEvents[i].data.u64;
-      uint32_t generation = (uint32_t)(readyEvents[i].data.u64 >> 32);
-      if (index >= (uint32_t)vm->fdWaiterCapacity || !vm->fdWaiters[index].active ||
-          vm->fdWaiters[index].generation != generation) {
-        continue;
-      }
-      struct GreenThread *gt = detachFdWaiterLocked(vm, (int)index, true, 0);
-      vm_complete_park(vm, gt);
-    }
-    // Linux can remove a raw-closed descriptor without reporting readiness.
-    validateClosedFdsLocked(vm);
+  int readyCount = epoll_wait(vm->epollFd, readyEvents, MAX_EVENT_WAITERS, timeout);
+  int error = errno;
+
+  if (readyCount < 0 && error != EINTR) {
+    int expected = 0;
+    atomic_compare_exchange_strong_explicit(&vm->runError, &expected, error,
+                                            memory_order_relaxed, memory_order_relaxed);
+    return -1;
   }
+
+  pthread_mutex_lock(&vm->eventLock);
+  int queued = processReadyEventsLocked(vm, readyEvents, readyCount);
   pthread_mutex_unlock(&vm->eventLock);
+  return queued;
+}
+
+static void drainPollerNotificationLocked(struct VM *vm) {
+  if (vm->pollerNotified) {
+    eventfd_t value;
+    while (eventfd_read(vm->wakeFd, &value) == -1 && errno == EINTR) {
+    }
+    vm->pollerNotified = false;
+  }
+}
+
+bool vm_wait_for_work(struct VM *vm, uint64_t generation) {
+  pthread_mutex_lock(&vm->idleLock);
+  // Publishers increment the generation after putting work on a queue.
+  if (vm->workGeneration != generation) {
+    pthread_mutex_unlock(&vm->idleLock);
+    return false;
+  }
+  if (atomic_load_explicit(&vm->blockingPoller, memory_order_relaxed)) {
+    vm->parkedWorkers++;
+    pthread_cond_wait(&vm->idleWorkers, &vm->idleLock);
+    vm->parkedWorkers--;
+    if (vm->notifiedWorkers > 0) {
+      vm->notifiedWorkers--;
+    }
+    bool needsPoller = !atomic_load_explicit(&vm->blockingPoller, memory_order_relaxed);
+    pthread_mutex_unlock(&vm->idleLock);
+    return needsPoller;
+  }
+
+  atomic_store_explicit(&vm->blockingPoller, true, memory_order_relaxed);
+  pthread_mutex_unlock(&vm->idleLock);
+  for (;;) {
+    int queued = waitForEvents(vm);
+    pthread_mutex_lock(&vm->idleLock);
+    drainPollerNotificationLocked(vm);
+    if (queued > 0) {
+      vm->workGeneration++;
+    }
+    int available = vm->parkedWorkers - vm->notifiedWorkers;
+    if (queued >= 0 && queued <= available && !vm->pollerHasWork) {
+      // Keep polling when idle peers can run the whole batch.
+      signalParkedWorkersLocked(vm, queued);
+      pthread_mutex_unlock(&vm->idleLock);
+      continue;
+    }
+
+    vm->pollerHasWork = false;
+    atomic_store_explicit(&vm->blockingPoller, false, memory_order_relaxed);
+    // The poller can run one ready thread. An idle peer can take over I/O.
+    int peers = queued - 1;
+    if (peers < 1 && atomic_load_explicit(&vm->eventWaiterCount, memory_order_acquire) > 0) {
+      peers = 1;
+    }
+    signalParkedWorkersLocked(vm, peers);
+    pthread_mutex_unlock(&vm->idleLock);
+    return false;
+  }
+}
+
+void vm_handoff_poller(struct VM *vm) {
+  pthread_mutex_lock(&vm->idleLock);
+  if (!atomic_load_explicit(&vm->blockingPoller, memory_order_relaxed) &&
+      atomic_load_explicit(&vm->eventWaiterCount, memory_order_acquire) > 0) {
+    signalParkedWorkersLocked(vm, 1);
+  }
+  pthread_mutex_unlock(&vm->idleLock);
 }

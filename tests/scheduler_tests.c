@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -78,6 +79,13 @@ static void sleepOneMillisecond(void){
     delay.tv_sec = 0;
     delay.tv_nsec = 1000000L;
     nanosleep(&delay, NULL);
+}
+
+static bool waitForFlag(atomic_bool* flag){
+    for (int i = 0; i < 1000 && !atomic_load(flag); i++) {
+        sleepOneMillisecond();
+    }
+    return atomic_load(flag);
 }
 
 static int countFreeFdWaiters(const struct VM* vm){
@@ -641,6 +649,97 @@ static void test_spawn_from_outside_running_vm_uses_shared_queue(void){
     vm_destroy(&vm);
 }
 
+struct IdleSpawnTest {
+    struct VM* vm;
+    struct GreenThread* parked;
+    int waitResult;
+};
+
+static void parkUntilExternalSpawn(void* arg){
+    struct IdleSpawnTest* test = arg;
+    test->parked = worker_get_current_thread(gt_current_worker());
+    // No FD or timer can wake the idle poller before the external submission.
+    test->waitResult = gt_yield_and_wait(NULL, NULL);
+}
+
+static void resumeAfterExternalSpawn(void* arg){
+    struct IdleSpawnTest* test = arg;
+    vm_complete_park(test->vm, test->parked);
+}
+
+static void test_external_spawn_wakes_blocking_worker(void){
+    struct VM vm;
+    int result = vm_init(&vm, 1);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        return;
+    }
+
+    struct IdleSpawnTest idle = {.vm = &vm, .waitResult = -1};
+    struct ExternalSpawnTest run = {.vm = &vm};
+    atomic_init(&run.finished, false);
+    int id = vm_spawn(&vm, parkUntilExternalSpawn, &idle);
+    CHECK(id > 0);
+    pthread_t runner;
+    result = id > 0 ? pthread_create(&runner, NULL, runExternalSpawnVM, &run) : -1;
+    CHECK_EQ_INT(result, 0);
+    if (result == 0) {
+        CHECK(waitForFlag(&vm.blockingPoller));
+        if (vm_spawn(&vm, resumeAfterExternalSpawn, &idle) < 0) {
+            abort();
+        }
+        bool finished = waitForFlag(&run.finished);
+        CHECK(finished);
+        if (!finished) {
+            // Rescue the blocked worker so a missing notification fails the test.
+            CHECK_EQ_INT(eventfd_write(vm.wakeFd, 1), 0);
+        }
+        CHECK_EQ_INT(pthread_join(runner, NULL), 0);
+        CHECK_EQ_INT(run.runResult, 0);
+        CHECK_EQ_INT(idle.waitResult, 0);
+    }
+    vm_destroy(&vm);
+}
+
+struct LocalWakeTest {
+    atomic_bool childRan;
+    bool sawPoller;
+    bool ranWhileParentActive;
+    int childId;
+};
+
+static void markIdlePeerRanChild(void* arg){
+    struct LocalWakeTest* test = arg;
+    atomic_store(&test->childRan, true);
+}
+
+static void spawnWhilePeerIsBlocked(void* arg){
+    struct LocalWakeTest* test = arg;
+    struct VM* vm = gt_current_worker()->vm;
+    test->sawPoller = waitForFlag(&vm->blockingPoller);
+    test->childId = gt_spawn(markIdlePeerRanChild, test);
+    test->ranWhileParentActive = waitForFlag(&test->childRan);
+}
+
+static void test_local_spawn_wakes_idle_thief(void){
+    struct VM vm;
+    int result = vm_init(&vm, 2);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        return;
+    }
+    for (int i = 0; i < 3; i++) {
+        struct LocalWakeTest test = {0};
+        atomic_init(&test.childRan, false);
+        CHECK(vm_spawn(&vm, spawnWhilePeerIsBlocked, &test) > 0);
+        CHECK_EQ_INT(vm_run(&vm), 0);
+        CHECK(test.sawPoller);
+        CHECK(test.childId > 0);
+        CHECK(test.ranWhileParentActive);
+    }
+    vm_destroy(&vm);
+}
+
 struct ReplaceFdTest {
     int readFd;
     int replacement;
@@ -720,6 +819,44 @@ static void test_close_and_fd_reuse_cancel_the_old_waiter(void){
     close(original[1]);
     close(replacement[0]);
     close(replacement[1]);
+}
+
+static void test_blocking_poller_detects_raw_closed_fd(void){
+    struct VM vm;
+    int result = vm_init(&vm, 1);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        return;
+    }
+    int fds[2];
+    result = makePipe(fds);
+    CHECK_EQ_INT(result, 0);
+    if (result == 0) {
+        struct ReplaceFdTest reader = {.readFd = fds[0], .replacement = -1};
+        struct ExternalSpawnTest run = {.vm = &vm};
+        atomic_init(&run.finished, false);
+        int id = vm_spawn(&vm, waitOnOldFd, &reader);
+        CHECK(id > 0);
+        pthread_t runner;
+        result = id > 0 ? pthread_create(&runner, NULL, runExternalSpawnVM, &run) : -1;
+        CHECK_EQ_INT(result, 0);
+        if (result == 0) {
+            CHECK(waitForFlag(&vm.blockingPoller));
+        }
+        CHECK_EQ_INT(close(fds[0]), 0);
+        if (result == 0) {
+            bool finished = waitForFlag(&run.finished);
+            CHECK(finished);
+            if (!finished) {
+                vm_close_fd(&vm, fds[0]);
+            }
+            CHECK_EQ_INT(pthread_join(runner, NULL), 0);
+            CHECK_EQ_INT(run.runResult, 0);
+            CHECK_EQ_INT(reader.oldError, EBADF);
+        }
+        close(fds[1]);
+    }
+    vm_destroy(&vm);
 }
 
 struct IntegrationState {
@@ -1229,7 +1366,10 @@ int main(void){
     RUN_TEST(test_global_wakeup_runs_while_local_queue_stays_busy);
     RUN_TEST(test_local_child_runs_while_parent_yields);
     RUN_TEST(test_spawn_from_outside_running_vm_uses_shared_queue);
+    RUN_TEST(test_external_spawn_wakes_blocking_worker);
+    RUN_TEST(test_local_spawn_wakes_idle_thief);
     RUN_TEST(test_close_and_fd_reuse_cancel_the_old_waiter);
+    RUN_TEST(test_blocking_poller_detects_raw_closed_fd);
     RUN_TEST(test_vm_run_integrates_sleep_read_spawn_and_yield);
     RUN_TEST(test_vm_run_handles_many_simultaneous_fd_waits);
     RUN_TEST(test_run_queue_supports_chase_lev_push_pop_and_steal);

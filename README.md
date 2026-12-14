@@ -60,6 +60,98 @@ admission.
 See [Single-task versus half-queue stealing](docs/steal-benchmark.md) for
 wall time and victim-queue transfer counts on balanced and concentrated work.
 
+## Concurrency benchmarks
+
+Run `make bench-scaling` on Linux for five shuffled trials per configuration.
+The target writes raw samples and a median summary to `build/benchmarks/scaling/`.
+With Matplotlib installed in the selected Python environment, it also writes
+`fibonacci-scaling.png` and `io-scaling.png`.
+
+- **Fibonacci DFS** computes the same `F(40)` as a serial DFS and as 64 fixed
+  DFS subtrees split at depth six. The parallel runs schedule them on 1, 2, 4, 8, and 16
+  native workers in either runtime and verify every result. Speedup uses the
+  serial DFS wall time as its baseline. This benchmark binary supports up to
+  32 native workers. Counts above the host's logical CPU count measure
+  oversubscription.
+- **I/O** sends 512 one-byte requests through local socket pairs, with up to
+  1, 2, 4, 8, 16, 32, or 64 requests in flight. The same responder echoes each
+  request after a 2 ms timer. Green clients use four scheduler workers and
+  park on socket reads. Pthread clients use one blocking thread per lane.
+  The results include throughput, per-run p95 latency, process CPU time
+  including the responder, and the peak number of requests awaiting a reply.
+
+Both parallel runtimes time worker startup, execution, and cleanup. The I/O
+timer starts after the sockets and timers have been created. Customize the
+sweeps with `SCALING_ARGS` and select Python with `PYTHON`, for example
+`make bench-scaling SCALING_ARGS='--fib-workers 1 2 4 8 --concurrency 1 8 32'`.
+
+Pass `--baseline PATH` to compare two scheduler builds in the same shuffled
+rounds. Build both binaries with the same version of
+`benchmarks/scaling_benchmark.c` and the same compiler flags, then pass the
+baseline binary alongside the current one.
+
+### Reproduce the I/O graphs and compare scheduler variants
+
+Run the complete I/O sweep on Linux with the default request counts of 512,
+8,192, 32,768, and 100,000, lane counts of 64, 128, 192, and 256, and one and
+four green workers. Each case runs once as a warm-up and seven times for
+measurement. The default pthread reference uses one pthread per lane.
+
+```sh
+./benchmarks/run_io_ablation.sh
+```
+
+The script interleaves variants and workloads in seeded, shuffled rounds.
+It saves `samples.csv`, `summary.csv`, the benchmark binaries, and `run.json`
+with build inputs and CPU affinity under `build/benchmarks/io-ablation/`.
+Set `PYTHON` to an interpreter with Matplotlib to also generate overview and
+full-grid PNGs and a PDF. The script prints the output directory.
+
+Pass a source checkout or an executable built with the current scaling
+driver as `--variant NAME=PATH`. Source variants are built with the same
+benchmark driver and compiler flags as the current scheduler. Repeat the
+flag to compare more variants. Change one runtime setting at a time to
+attribute the difference to that setting.
+
+```sh
+./benchmarks/run_io_ablation.sh \
+  --variant old=/path/to/old-checkout \
+  --requests 8192 32768 --lanes 64 128 --workers 1 4 --delay-ms 1 2 \
+  --repeats 5 --cpus 0-3
+```
+
+Run `./benchmarks/run_io_ablation.sh --help` for output, warm-up, seed, timeout,
+and pthread options. Select CPUs available on the benchmark host. To redraw
+from saved results, run `python3 benchmarks/plot_io_ablation.py /path/to/summary.csv`
+with Matplotlib available.
+
+### Results on an Intel Core i3-3120M
+
+Linux x86-64, two physical cores and four logical CPUs, GCC 16.2.1 with
+`-O2`. Runs used CPUs 0–3. Each run sent 100,000 requests over local sockets
+with a 2 ms reply delay. The values below are medians from seven shuffled
+trials per case after one warm-up. Pthreads used one blocking thread per lane.
+
+| Concurrent lanes | Green, 1 worker (req/s) | Green, 4 workers (req/s) | Pthreads (req/s) |
+| ---: | ---: | ---: | ---: |
+| 64 | 29,478 | 29,410 | 30,036 |
+| 128 | 57,391 | 53,006 | 55,970 |
+| 192 | 79,146 | 69,847 | 72,203 |
+| 256 | 86,656 | 77,924 | 75,729 |
+
+At 256 lanes, wall time includes worker startup and cleanup. CPU time per
+request includes the responder.
+
+| Runtime | Wall time (s) | Request p95 (ms) | Process CPU (µs/request) |
+| --- | ---: | ---: | ---: |
+| Green, 1 worker | 1.154 | 3.963 | 22.097 |
+| Green, 4 workers | 1.283 | 3.958 | 32.561 |
+| Pthreads, 256 threads | 1.321 | 4.046 | 26.083 |
+
+The CPU-bound Fibonacci run on the same host took 303.00 ms with serial
+DFS, 144.42 ms with four green workers, and 141.55 ms with a four-thread
+pthread pool. These are medians of 15 runs of F(40).
+
 ## Comparison with pthreads
 
 See [Runtime comparison with pthreads](docs/pthread-comparison.md) for

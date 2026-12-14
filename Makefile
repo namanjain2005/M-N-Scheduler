@@ -12,18 +12,22 @@ RUNTIME_HEADERS := $(wildcard include/mnscheduler/*.h)
 APP_SRCS := app/main.c
 TEST_SRCS := tests/scheduler_tests.c $(RUNTIME_SRCS)
 BENCH_SRCS := benchmarks/scheduler_benchmark.c benchmarks/benchmark_workloads.c $(RUNTIME_SRCS)
+SCALING_SRCS := benchmarks/scaling_benchmark.c benchmarks/benchmark_workloads.c $(RUNTIME_SRCS)
 SRCS := $(APP_SRCS) $(RUNTIME_SRCS)
 
 APP_BIN := $(BIN_DIR)/mnscheduler
 TEST_BIN := $(BIN_DIR)/scheduler_tests
 BENCH_BIN := $(BIN_DIR)/scheduler_benchmark
 BENCH_FIB_N := 10
+SCALING_BIN := $(BIN_DIR)/scaling_benchmark
+SCALING_ARGS ?=
+PYTHON ?= python3
 APP_OBJS := $(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(APP_SRCS) $(RUNTIME_SRCS))
 TEST_OBJS := $(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(TEST_SRCS))
 BENCH_OBJS := $(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(BENCH_SRCS))
 PROFILE_FLAGS := -pg
 
-.PHONY: all clean run test bench flamegraph-main flamegraph-bench flamegraph-test flamegraph-all
+.PHONY: all clean run test bench bench-scaling flamegraph-main flamegraph-bench flamegraph-test flamegraph-all
 
 all: $(APP_BIN)
 
@@ -38,6 +42,10 @@ $(TEST_BIN): $(TEST_OBJS)
 $(BENCH_BIN): $(BENCH_OBJS)
 	@mkdir -p $(@D)
 	$(CC) $^ $(LDFLAGS) -o $@
+
+$(SCALING_BIN): $(SCALING_SRCS) $(RUNTIME_HEADERS) benchmarks/benchmark_workloads.h Makefile
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) -O2 -DMAX_WORKERS=32 $(SCALING_SRCS) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/obj/%.o: %.c $(RUNTIME_HEADERS)
 	@mkdir -p $(@D)
@@ -58,6 +66,9 @@ bench: $(BENCH_BIN)
 	./$(BENCH_BIN) pthread fib 4 $(BENCH_FIB_N)
 	./$(BENCH_BIN) green io 8 64 4096 4
 	./$(BENCH_BIN) pthread io 8 64 4096
+
+bench-scaling: $(SCALING_BIN)
+	$(PYTHON) benchmarks/run_scaling.py $(SCALING_BIN) $(BUILD_DIR)/benchmarks/scaling $(SCALING_ARGS)
 
 flamegraph-main:
 	@mkdir -p $(PROFILE_DIR)
