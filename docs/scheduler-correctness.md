@@ -239,7 +239,7 @@ Run the probes and the ordinary scheduler stress test on Linux.
 
 ```sh
 work=$(mktemp -d)
-gcc -O2 -std=gnu11 -pthread -I. tests/run_queue_probes.c -o "$work/probes"
+gcc -O2 -std=gnu11 -pthread -Iinclude tests/run_queue_probes.c -o "$work/probes"
 timeout 10s "$work/probes"
 make -B test
 ```

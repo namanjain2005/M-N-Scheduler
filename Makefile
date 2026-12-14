@@ -1,6 +1,7 @@
 CC := gcc
-CFLAGS := -Wall -Wextra -Wpedantic -g -Iinclude -I.
+CFLAGS := -Wall -Wextra -Wpedantic -g
 LDFLAGS := -pthread
+INCLUDES := -Iinclude
 
 BUILD_DIR := build
 BIN_DIR := $(BUILD_DIR)/bin
@@ -38,7 +39,7 @@ $(BENCH_BIN): $(BENCH_OBJS)
 
 $(BUILD_DIR)/obj/%.o: %.c
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) -c $< -o $@
 
 run: $(APP_BIN)
 	./$(APP_BIN)
@@ -58,19 +59,19 @@ bench: $(BENCH_BIN)
 
 flamegraph-main:
 	@mkdir -p $(PROFILE_DIR)
-	$(CC) $(CFLAGS) $(PROFILE_FLAGS) $(SRCS) $(LDFLAGS) -o $(PROFILE_DIR)/mnscheduler_prof
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(PROFILE_FLAGS) $(SRCS) $(LDFLAGS) -o $(PROFILE_DIR)/mnscheduler_prof
 	python3 tools/scripts/generate_flamegraph.py --binary ./$(PROFILE_DIR)/mnscheduler_prof --output $(PROFILE_DIR)/flamegraph_main.svg --title "MNScheduler Main execution"
 
 flamegraph-bench:
 	@mkdir -p $(PROFILE_DIR)
-	$(CC) $(CFLAGS) $(PROFILE_FLAGS) $(BENCH_SRCS) $(LDFLAGS) -o $(PROFILE_DIR)/scheduler_benchmark_prof
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(PROFILE_FLAGS) $(BENCH_SRCS) $(LDFLAGS) -o $(PROFILE_DIR)/scheduler_benchmark_prof
 	python3 tools/scripts/generate_flamegraph.py --binary ./$(PROFILE_DIR)/scheduler_benchmark_prof --output $(PROFILE_DIR)/flamegraph_bench_switch.svg --title "MNScheduler Benchmark - Switch" green switch 32 100000 4
 	python3 tools/scripts/generate_flamegraph.py --binary ./$(PROFILE_DIR)/scheduler_benchmark_prof --output $(PROFILE_DIR)/flamegraph_bench_fib.svg --title "MNScheduler Benchmark - Fibonacci" green fib 4 25 4
 	python3 tools/scripts/generate_flamegraph.py --binary ./$(PROFILE_DIR)/scheduler_benchmark_prof --output $(PROFILE_DIR)/flamegraph_bench_io.svg --title "MNScheduler Benchmark - IO" green io 8 64 4096 4
 
 flamegraph-test:
 	@mkdir -p $(PROFILE_DIR)
-	$(CC) $(CFLAGS) $(PROFILE_FLAGS) $(TEST_SRCS) $(LDFLAGS) -o $(PROFILE_DIR)/scheduler_tests_prof
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(PROFILE_FLAGS) $(TEST_SRCS) $(LDFLAGS) -o $(PROFILE_DIR)/scheduler_tests_prof
 	python3 tools/scripts/generate_flamegraph.py --binary ./$(PROFILE_DIR)/scheduler_tests_prof --output $(PROFILE_DIR)/flamegraph_test.svg --title "MNScheduler Unit Tests"
 
 flamegraph-all: flamegraph-main flamegraph-bench flamegraph-test
