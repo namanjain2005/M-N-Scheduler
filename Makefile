@@ -1,5 +1,5 @@
 CC := gcc
-CFLAGS := -Wall -Wextra -Wpedantic -g -Iinclude/mnscheduler -I.
+CFLAGS := -Wall -Wextra -Wpedantic -g -Iinclude -I.
 LDFLAGS := -pthread
 
 BUILD_DIR := build

@@ -70,9 +70,13 @@ set -euo pipefail
 work=$(mktemp -d /tmp/mnscheduler-pthreads.XXXXXX) &&
 mkdir "$work/base" "$work/local" &&
 git archive 112f2b0 | tar -x -C "$work/base" &&
-cp src/{RunQueue,Worker,VM,GreenThread}.c include/mnscheduler/{RunQueue,Worker,VM,GreenThread}.h "$work/local/" &&
+mkdir -p "$work/base/include/mnscheduler" &&
+cp "$work/base"/{GreenThread,RunQueue,VM,Worker}.h "$work/base/include/mnscheduler/" &&
+mkdir -p "$work/local/include/mnscheduler" &&
+cp src/*.c "$work/local/" &&
+cp include/mnscheduler/*.h "$work/local/include/mnscheduler/" &&
 for version in base local; do
-    gcc -O2 -std=gnu11 -pthread -I "$work/$version" benchmarks/pthread_comparison.c \
+    gcc -O2 -std=gnu11 -pthread -I "$work/$version" -I "$work/$version/include" benchmarks/pthread_comparison.c \
         "$work/$version"/{GreenThread,RunQueue,VM,Worker}.c -o "$work/$version/comparison" || exit
 done &&
 printf '%s\n' "$work" &&

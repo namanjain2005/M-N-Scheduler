@@ -15,7 +15,7 @@ make run
 - `src/` and `include/mnscheduler/` contain the runtime implementation and public headers.
 - `tests/` and `benchmarks/` contain correctness checks and performance drivers.
 - `docs/` contains design notes and benchmark reports.
-- `tools/` contains profiling scripts and the vendored FlameGraph utility.
+- `tools/` contains profiling scripts and the FlameGraph submodule. Initialize it with `git submodule update --init --recursive` before generating flame graphs.
 - `build/` holds generated binaries, object files, and profiling output. Remove it with `make clean`.
 - `artifacts/` preserves profiling and build outputs generated before this layout change.
 

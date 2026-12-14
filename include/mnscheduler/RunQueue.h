@@ -1,7 +1,7 @@
 #ifndef RUN_QUEUE_H
 #define RUN_QUEUE_H
 
-#include "GreenThread.h"
+#include "mnscheduler/GreenThread.h"
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <stddef.h>

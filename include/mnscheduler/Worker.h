@@ -1,7 +1,7 @@
 #ifndef WORKER_H
 #define WORKER_H
 
-#include "RunQueue.h"
+#include "mnscheduler/RunQueue.h"
 #include <pthread.h>
 #include <ucontext.h>
 

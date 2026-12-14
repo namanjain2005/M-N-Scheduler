@@ -1,6 +1,6 @@
-#include "Worker.h"
-#include "GreenThread.h"
-#include "VM.h"
+#include "mnscheduler/Worker.h"
+#include "mnscheduler/GreenThread.h"
+#include "mnscheduler/VM.h"
 
 #include <errno.h>
 #include <stdio.h>

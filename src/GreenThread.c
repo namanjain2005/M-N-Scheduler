@@ -2,9 +2,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "GreenThread.h"
-#include "VM.h"
-#include "Worker.h"
+#include "mnscheduler/GreenThread.h"
+#include "mnscheduler/VM.h"
+#include "mnscheduler/Worker.h"
 
 #include <errno.h>
 #include <stdint.h>

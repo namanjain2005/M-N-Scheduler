@@ -62,7 +62,9 @@ git archive 948061e -- "${runtime[@]}" | tar -x -C "$work/single"
 git archive aabe388 -- "${runtime[@]}" | tar -x -C "$work/half"
 
 for version in single half; do
-    gcc -O2 -std=gnu11 -pthread -I "$work/$version" benchmarks/steal_benchmark.c \
+    mkdir -p "$work/$version/include/mnscheduler"
+    cp "$work/$version"/{GreenThread,RunQueue,VM,Worker}.h "$work/$version/include/mnscheduler/"
+    gcc -O2 -std=gnu11 -pthread -I "$work/$version" -I "$work/$version/include" benchmarks/steal_benchmark.c \
         "$work/$version"/{GreenThread,RunQueue,VM,Worker}.c -o "$work/steal-$version"
 done
 
