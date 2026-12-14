@@ -11,7 +11,7 @@ deques, the shared FIFO, and the scheduler transitions that connect them.
   creating workers, and each worker passes through it before dispatching.
   An external `vm_spawn()` that observes `VM_RUNNING` under the lock
   submits to the shared queue. The manual runner is for a quiescent VM.
-  [VM.c](../src/VM.c#L296) · [Worker.c](../src/Worker.c#L207)
+  [VM.c](../src/VM.c#L296) · [Worker.c](../src/Worker.c#L168)
 - `lifecycleLock` protects external admission and lifecycle transitions.
   `GlobalRunQueue` has its own mutex for the shared ring and overflow list.
   External admission can acquire the queue mutex while holding
@@ -125,7 +125,7 @@ registration and recording readiness or an error. A successfully registered
 wait has at most one E because detachment clears the active slot under
 `eventLock` and later deliveries must match both active slot and generation.
 The worker has one S for that park. [Worker.c](../src/Worker.c#L92) ·
-[VM.c](../src/VM.c#L506) · [VM.c](../src/VM.c#L679)
+[VM.c](../src/VM.c#L506) · [VM.c](../src/VM.c#L705)
 
 The running green thread initializes `parkHandoff` to false before it
 registers. Each arrival exchanges true into the flag. The atomic exchanges
@@ -161,7 +161,7 @@ the original error. [GreenThread.c](../src/GreenThread.c#L162) ·
 The generation check assumes an old kernel event cannot survive until the
 same slot reuses the same 32-bit generation. The counter and this bound are
 part of the event identity contract. [VM.c](../src/VM.c#L450) ·
-[VM.c](../src/VM.c#L679)
+[VM.c](../src/VM.c#L705)
 
 ## 4. A full ready ring cannot discard an admitted task
 
@@ -188,7 +188,7 @@ transfer. Each extra entry leaves the FIFO before the caller publishes it
 through an ordinary local push. The scheduler uses single-entry claims
 for the shared queue. Its batch-steal path targets other workers' local
 deques. [GlobalRunQueue.c](../src/GlobalRunQueue.c#L96) ·
-[Worker.c](../src/Worker.c#L125)
+[Worker.c](../src/Worker.c#L146)
 
 Each wakeup with a publication right and each yielded task that cannot rejoin
 its local queue has one of these two insertion paths. Overflow uses the
@@ -198,7 +198,7 @@ during a run use the same shared path.
 A spawn to a local deque can return `EAGAIN` when its capacity check sees
 a full deque. In that case, the enqueue writes no slot and spawn rolls back
 its active count reservation before returning. [GlobalRunQueue.c](../src/GlobalRunQueue.c#L44) ·
-[VM.c](../src/VM.c#L286) · [Worker.c](../src/Worker.c#L242)
+[VM.c](../src/VM.c#L286) · [Worker.c](../src/Worker.c#L224)
 
 ## 5. A submission cannot slip past the idle shutdown decision
 
@@ -226,7 +226,7 @@ run state after acquiring that lock. If a creation fails, the state is
 `VM_STOPPING` before any worker gets past the gate, so none dispatches.
 Each started worker decrements `liveWorkers` under the lock on exit.
 `vm_run()` waits for zero and attempts every corresponding join before
-returning. [VM.c](../src/VM.c#L348) · [Worker.c](../src/Worker.c#L207)
+returning. [VM.c](../src/VM.c#L348) · [Worker.c](../src/Worker.c#L236)
 
 ## 6. A busy local queue cannot suppress global checks indefinitely
 
@@ -242,17 +242,18 @@ global entries ahead and a worker keeps making completed searches, at most
 `61 × (k + 1)` of that worker's subsequent searches are needed to select the
 item or have another worker select it first. The bound is in scheduler
 searches. A cooperative task can occupy its worker until it yields, parks,
-or returns. [Worker.c](../src/Worker.c#L143)
+or returns. [Worker.c](../src/Worker.c#L125)
 
 ## 7. An empty queue scan can safely block
 
-A worker first looks for ready I/O without blocking, then checks its local
-deque, the global queue, and peer deques. After an empty scan, it snapshots
-`workGeneration` under `idleLock`, checks for shutdown, and scans the queues
-again. Notifications completed before the snapshot order their queue
+`worker_find_runnable_thread()` polls ready I/O without blocking, then checks
+the run queues. After an empty scan, the worker snapshots `workGeneration`
+under `idleLock`. If shutdown may be pending, it restarts the loop to make
+the decision under `lifecycleLock`. Otherwise it scans just the queues again
+before parking. Notifications completed before the snapshot order their queue
 publications before the second scan. A later notification either changes the
 generation before the worker enters the wait or wakes it after it has parked.
-[Worker.c](../src/Worker.c)
+[Worker.c](../src/Worker.c#L160)
 
 One idle worker at a time owns the blocking `epoll_wait`. Its peers park on
 the idle condition variable. Work publications signal available peers and
@@ -261,12 +262,12 @@ poller stays in that role when peers can run the whole ready batch. If it
 returns to dispatch while I/O is pending, it signals a peer to take over.
 The shutdown transition wakes both kinds of sleepers. [VM.c](../src/VM.c)
 
-The poller holds neither `idleLock` nor `eventLock` during `epoll_wait`. Event
-consumption still checks the waiter generation under `eventLock` and uses the
-same park handoff. While caller-owned readable FDs are registered, the poller
-wakes periodically to validate raw closes. Registering the first readable FD
-interrupts an indefinite wait so the poller can apply that timeout.
-[VM.c](../src/VM.c)
+Both modes consume the ready batch in the same function, checking the
+waiter generation under `eventLock` and using the park handoff. The blocking
+poller holds neither `idleLock` nor `eventLock` during `epoll_wait`. While
+caller-owned readable FDs are registered, it wakes periodically to validate
+raw closes. Registering the first readable FD interrupts an indefinite wait
+so the poller can apply that timeout. [VM.c](../src/VM.c#L681)
 
 ## 8. Verification
 

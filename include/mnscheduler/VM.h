@@ -71,6 +71,7 @@ void vm_abort_park(struct VM* vm, struct GreenThread* gt);
 int vm_close_fd(struct VM* vm, int fd);
 int vm_enqueue_ready_thread(struct VM* vm, struct GreenThread* gt);
 void vm_complete_park(struct VM* vm, struct GreenThread* gt);
+// Poll ready events without blocking.
 void vm_process_events(struct VM* vm);
 uint64_t vm_work_generation(struct VM* vm);
 bool vm_wait_for_work(struct VM* vm, uint64_t generation);

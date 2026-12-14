@@ -122,24 +122,6 @@ void worker_run(struct Worker* worker, struct GreenThread* gt){
     current_worker = previous;
 }
 
-static struct GreenThread* worker_steal_from_other(struct Worker* worker){
-    struct VM* vm = worker->vm;
-
-    for (int offset = 1; offset < vm->workerCount; offset++) {
-        int victim_index = (worker->id + offset) % vm->workerCount;
-        struct GreenThread* stolen = stealHalfRunQueue(
-            vm->workers[victim_index].run_queue, worker->run_queue);
-        if (stolen != NULL) {
-            // Peers may have looked while the stolen batch was between queues.
-            if (!isRunQueueEmpty(worker->run_queue)) {
-                vm_notify_work(vm, false);
-            }
-            return stolen;
-        }
-    }
-    return NULL;
-}
-
 static struct GreenThread* worker_find_queued_thread(struct Worker* worker){
     struct VM* vm = worker->vm;
 
@@ -150,21 +132,24 @@ static struct GreenThread* worker_find_queued_thread(struct Worker* worker){
     }
 
     struct GreenThread* gt = checkGlobalFirst ? dequeueGlobalRunQueue(&vm->globalQueue) : NULL;
+    if (gt == NULL && worker->preferOldestLocal) {
+        worker->preferOldestLocal = false;
+        gt = stealRunQueue(worker->run_queue);
+    }
+    // An oldest-first claim can lose to a peer while newer work remains.
     if (gt == NULL) {
-        if (worker->preferOldestLocal) {
-            worker->preferOldestLocal = false;
-            gt = stealRunQueue(worker->run_queue);
-        }
-        // An oldest-first claim can lose to a peer while newer work remains.
-        if (gt == NULL) {
-            gt = worker_dequeue(worker);
-        }
+        gt = worker_dequeue(worker);
     }
     if (gt == NULL && !checkGlobalFirst) {
         gt = dequeueGlobalRunQueue(&vm->globalQueue);
     }
-    if (gt == NULL) {
-        gt = worker_steal_from_other(worker);
+    for (int offset = 1; gt == NULL && offset < vm->workerCount; offset++) {
+        int victim_index = (worker->id + offset) % vm->workerCount;
+        gt = stealHalfRunQueue(vm->workers[victim_index].run_queue, worker->run_queue);
+        // Peers may have looked while the stolen batch was between queues.
+        if (gt != NULL && !isRunQueueEmpty(worker->run_queue)) {
+            vm_notify_work(vm, false);
+        }
     }
     if (gt != NULL) {
         atomic_store(&gt->queued, 0);
@@ -176,32 +161,8 @@ struct GreenThread* worker_find_runnable_thread(struct Worker* worker){
     if (worker == NULL || worker->vm == NULL) {
         return NULL;
     }
-    if (atomic_load_explicit(&worker->vm->eventWaiterCount, memory_order_acquire) > 0) {
-        vm_process_events(worker->vm);
-    }
+    vm_process_events(worker->vm);
     return worker_find_queued_thread(worker);
-}
-
-static bool worker_should_run(struct VM* vm){
-    if (atomic_load_explicit(&vm->activeThreadCount, memory_order_relaxed) > 0 &&
-        atomic_load_explicit(&vm->runError, memory_order_relaxed) == 0) {
-        return true;
-    }
-
-    // Serialize the final idle check with submissions.
-    pthread_mutex_lock(&vm->lifecycleLock);
-    bool running = vm->runState == VM_RUNNING;
-    bool ready = running &&
-        atomic_load_explicit(&vm->activeThreadCount, memory_order_relaxed) > 0 &&
-        atomic_load_explicit(&vm->runError, memory_order_relaxed) == 0;
-    if (!ready) {
-        vm->runState = VM_STOPPING;
-    }
-    pthread_mutex_unlock(&vm->lifecycleLock);
-    if (running && !ready) {
-        vm_notify_work(vm, true);
-    }
-    return ready;
 }
 
 void* worker_main(void* arg){
@@ -213,14 +174,35 @@ void* worker_main(void* arg){
     bool started = vm->runState == VM_RUNNING;
     pthread_mutex_unlock(&vm->lifecycleLock);
     bool needsPoller = false;
-    while (started && worker_should_run(vm)) {
+    while (started) {
+        if (atomic_load_explicit(&vm->activeThreadCount, memory_order_relaxed) <= 0 ||
+            atomic_load_explicit(&vm->runError, memory_order_relaxed) != 0) {
+            // Serialize the final idle check with submissions.
+            pthread_mutex_lock(&vm->lifecycleLock);
+            bool running = vm->runState == VM_RUNNING;
+            bool ready = running &&
+                atomic_load_explicit(&vm->activeThreadCount, memory_order_relaxed) > 0 &&
+                atomic_load_explicit(&vm->runError, memory_order_relaxed) == 0;
+            if (running && !ready) {
+                vm->runState = VM_STOPPING;
+            }
+            pthread_mutex_unlock(&vm->lifecycleLock);
+            if (!ready) {
+                if (running) {
+                    vm_notify_work(vm, true);
+                }
+                break;
+            }
+        }
+
         struct GreenThread* gt = worker_find_runnable_thread(worker);
         if (gt == NULL) {
             uint64_t generation = vm_work_generation(vm);
-            if (!worker_should_run(vm)) {
-                break;
+            if (atomic_load_explicit(&vm->activeThreadCount, memory_order_relaxed) <= 0 ||
+                atomic_load_explicit(&vm->runError, memory_order_relaxed) != 0) {
+                continue;
             }
-            // Recheck after the snapshot to close the search-to-sleep race.
+            // Recheck the queues after the snapshot before parking.
             gt = worker_find_queued_thread(worker);
             if (gt == NULL) {
                 if (vm_wait_for_work(vm, generation)) {

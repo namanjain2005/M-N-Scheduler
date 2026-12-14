@@ -172,8 +172,9 @@ static void test_register_readable_rejects_duplicate_and_wakes_once(void){
     CHECK_EQ_INT(duplicate->state, READY);
     CHECK_EQ_INT(activeFdWaiterCount(&vm), 1);
 
+    CHECK(worker_find_runnable_thread(&vm.workers[0]) == NULL);
     CHECK_EQ_INT((int)write(fds[1], "x", 1), 1);
-    ready = pollReadyThread(&vm);
+    ready = worker_find_runnable_thread(&vm.workers[0]);
     CHECK(ready == waiter);
     CHECK_EQ_INT(waiter->state, READY);
     CHECK_EQ_INT(vm.fdToWaiter[fds[0]], -1);
@@ -184,11 +185,11 @@ static void test_register_readable_rejects_duplicate_and_wakes_once(void){
         gt_destroy(ready);
         waiter = NULL;
     }
+    vm_destroy(&vm);
     gt_destroy(waiter);
     gt_destroy(duplicate);
     close(fds[0]);
     close(fds[1]);
-    vm_destroy(&vm);
 }
 
 static void test_register_sleep_uses_fd_waiters_and_wakes_once(void){

@@ -676,8 +676,32 @@ static void validateClosedFdsLocked(struct VM *vm) {
   }
 }
 
-static int processReadyEventsLocked(struct VM *vm, const struct epoll_event *events,
-                                    int readyCount) {
+enum EventPollMode { EVENTS_NONBLOCKING, EVENTS_BLOCKING };
+
+static int processEvents(struct VM *vm, enum EventPollMode mode) {
+  int timeout = 0;
+  if (mode == EVENTS_BLOCKING) {
+    // Leave eventLock available for FD registration and close while waiting.
+    pthread_mutex_lock(&vm->eventLock);
+    timeout = vm->readableWaiterCount > 0 ? FD_VALIDATION_INTERVAL_MS : -1;
+    pthread_mutex_unlock(&vm->eventLock);
+  } else if (pthread_mutex_trylock(&vm->eventLock) != 0) {
+    return 0;
+  }
+
+  struct epoll_event events[MAX_EVENT_WAITERS];
+  int readyCount = epoll_wait(vm->epollFd, events, MAX_EVENT_WAITERS, timeout);
+  if (mode == EVENTS_BLOCKING) {
+    if (readyCount < 0 && errno != EINTR) {
+      int error = errno;
+      int expected = 0;
+      atomic_compare_exchange_strong_explicit(&vm->runError, &expected, error,
+                                              memory_order_relaxed, memory_order_relaxed);
+      return -1;
+    }
+    pthread_mutex_lock(&vm->eventLock);
+  }
+
   int queued = 0;
   for (int i = 0; i < readyCount; i++) {
     uint64_t event = events[i].data.u64;
@@ -695,19 +719,16 @@ static int processReadyEventsLocked(struct VM *vm, const struct epoll_event *eve
   }
   // Linux can remove a raw-closed descriptor without reporting readiness.
   validateClosedFdsLocked(vm);
+  pthread_mutex_unlock(&vm->eventLock);
   return queued;
 }
 
 void vm_process_events(struct VM *vm) {
   if (vm == NULL || atomic_load_explicit(&vm->eventWaiterCount, memory_order_acquire) == 0 ||
-      atomic_load_explicit(&vm->blockingPoller, memory_order_relaxed) ||
-      pthread_mutex_trylock(&vm->eventLock) != 0) {
+      atomic_load_explicit(&vm->blockingPoller, memory_order_relaxed)) {
     return;
   }
-  struct epoll_event readyEvents[MAX_EVENT_WAITERS];
-  int readyCount = epoll_wait(vm->epollFd, readyEvents, MAX_EVENT_WAITERS, 0);
-  int queued = processReadyEventsLocked(vm, readyEvents, readyCount);
-  pthread_mutex_unlock(&vm->eventLock);
+  int queued = processEvents(vm, EVENTS_NONBLOCKING);
   if (queued > 0) {
     notifyReadyWork(vm, queued);
   }
@@ -718,28 +739,6 @@ uint64_t vm_work_generation(struct VM *vm) {
   uint64_t generation = vm->workGeneration;
   pthread_mutex_unlock(&vm->idleLock);
   return generation;
-}
-
-static int waitForEvents(struct VM *vm) {
-  pthread_mutex_lock(&vm->eventLock);
-  int timeout = vm->readableWaiterCount > 0 ? FD_VALIDATION_INTERVAL_MS : -1;
-  pthread_mutex_unlock(&vm->eventLock);
-
-  struct epoll_event readyEvents[MAX_EVENT_WAITERS];
-  int readyCount = epoll_wait(vm->epollFd, readyEvents, MAX_EVENT_WAITERS, timeout);
-  int error = errno;
-
-  if (readyCount < 0 && error != EINTR) {
-    int expected = 0;
-    atomic_compare_exchange_strong_explicit(&vm->runError, &expected, error,
-                                            memory_order_relaxed, memory_order_relaxed);
-    return -1;
-  }
-
-  pthread_mutex_lock(&vm->eventLock);
-  int queued = processReadyEventsLocked(vm, readyEvents, readyCount);
-  pthread_mutex_unlock(&vm->eventLock);
-  return queued;
 }
 
 static void drainPollerNotificationLocked(struct VM *vm) {
@@ -773,7 +772,7 @@ bool vm_wait_for_work(struct VM *vm, uint64_t generation) {
   atomic_store_explicit(&vm->blockingPoller, true, memory_order_relaxed);
   pthread_mutex_unlock(&vm->idleLock);
   for (;;) {
-    int queued = waitForEvents(vm);
+    int queued = processEvents(vm, EVENTS_BLOCKING);
     pthread_mutex_lock(&vm->idleLock);
     drainPollerNotificationLocked(vm);
     if (queued > 0) {

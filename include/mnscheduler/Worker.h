@@ -32,6 +32,7 @@ struct GreenThread* worker_get_current_thread(const struct Worker* worker);
 // Direct runner for a quiescent VM. vm_run owns workers during a managed run.
 void worker_run(struct Worker* worker, struct GreenThread* gt);
 void* worker_main(void* arg);
+// Poll ready I/O without blocking, then look for a runnable thread.
 struct GreenThread* worker_find_runnable_thread(struct Worker* worker);
 
 #endif
