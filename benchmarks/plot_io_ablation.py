@@ -51,8 +51,9 @@ def make_series(keys):
         if mode == "pthread":
             styles[mode, variant, workers] = ("Pthreads · 1 per lane", "#994A25", "^")
         else:
-            worker_label = "worker" if workers == 1 else "workers"
-            styles[mode, variant, workers] = (f"{variant} · {workers} {worker_label}",
+            name, unit = ("Native epoll", "thread") if mode == "reactor" else (variant, "worker")
+            unit = unit if workers == 1 else unit + "s"
+            styles[mode, variant, workers] = (f"{name} · {workers} {unit}",
                                               COLORS[index % len(COLORS)], MARKERS[index % len(MARKERS)])
             index += 1
     return styles
@@ -113,10 +114,10 @@ def heading(fig, title, subtitle, styles, left):
     return 0.80 - 0.035 * (ceil(len(handles) / columns) - 1)
 
 
-def overview(rows, styles, requests, lanes, delay_ms):
+def overview(rows, styles, requests, lanes, delay_ms, workload):
     fig, axes = plt.subplots(2, 3, figsize=(13.6, 8.2), sharey="col")
     top = heading(fig, f"I/O scaling to {requests[-1]:,} requests",
-                  f"{delay_ms} ms reply delay · medians and interquartile ranges", styles, 0.08)
+                  f"{delay_ms} ms reply delay{workload} · medians and interquartile ranges", styles, 0.08)
     fig.subplots_adjust(left=0.08, right=0.97, bottom=0.115, top=top - 0.046,
                         wspace=0.33, hspace=0.59)
     request_slice = [row for row in rows if row["requests"] == requests[-1]]
@@ -134,12 +135,14 @@ def overview(rows, styles, requests, lanes, delay_ms):
     return fig
 
 
-def grid(rows, styles, requests, shown_lanes, delay_ms):
+def grid(rows, styles, ticks, shown_lanes, delay_ms, x_key, workload):
     fig, axes = plt.subplots(4, len(shown_lanes), squeeze=False, sharex=True, sharey="row",
                              figsize=(max(7, 3.7 * len(shown_lanes)), 11.5))
     left = 0.12 if len(shown_lanes) < 3 else 0.09
-    top = heading(fig, "I/O scaling by lane count",
-                  f"{delay_ms} ms reply delay · medians and interquartile ranges", styles, left)
+    title = "I/O with CPU work per reply" if x_key == "cpu_rounds" else "I/O scaling by lane count"
+    xlabel = "CPU iterations per reply" if x_key == "cpu_rounds" else "Total requests"
+    top = heading(fig, title,
+                  f"{delay_ms} ms reply delay{workload} · medians and interquartile ranges", styles, left)
     fig.subplots_adjust(left=left, right=0.97, bottom=0.083, top=top,
                         wspace=0.20, hspace=0.30)
     for column, lanes in enumerate(shown_lanes):
@@ -147,11 +150,11 @@ def grid(rows, styles, requests, shown_lanes, delay_ms):
         axes[0][column].set_title(f"{lanes:,} lanes", fontsize=13, fontweight="bold")
         for row, metric in enumerate(GRID):
             ax = axes[row][column]
-            draw(ax, lane_rows, styles, metric, "requests", requests, delay_ms)
+            draw(ax, lane_rows, styles, metric, x_key, ticks, delay_ms)
             if column:
                 ax.set_ylabel("")
             if row == len(GRID) - 1:
-                ax.set_xlabel("Total requests")
+                ax.set_xlabel(xlabel)
     for row, metric in enumerate(GRID):
         set_shared_limits(axes[row][0], metric, rows, delay_ms)
     fig.text(left, 0.035, "CPU time includes the I/O responder.", fontsize=9, color="#405267")
@@ -164,6 +167,13 @@ def save_figure(figure, output, name, pdf):
     plt.close(figure)
 
 
+def save_grids(rows, styles, ticks, lanes, delay, x_key, workload, output, name, pdf):
+    for index in range(0, len(lanes), 4):
+        page = f"-{index // 4 + 1}" if len(lanes) > 4 else ""
+        figure = grid(rows, styles, ticks, lanes[index:index + 4], delay, x_key, workload)
+        save_figure(figure, output, name + page, pdf)
+
+
 def plot(summary, output):
     with summary.open(newline="") as stream:
         rows = list(csv.DictReader(stream))
@@ -172,7 +182,8 @@ def plot(summary, output):
     for row in rows:
         for field in ("requests", "lanes", "delay_ms", "workers"):
             row[field] = int(row[field])
-        row["series"] = row["mode"], row["variant"], row["workers"] if row["mode"] == "green" else 0
+        row["cpu_rounds"] = int(row.get("cpu_rounds", 0))
+        row["series"] = row["mode"], row["variant"], 0 if row["mode"] == "pthread" else row["workers"]
     delays = sorted({row["delay_ms"] for row in rows})
     output.mkdir(parents=True, exist_ok=True)
     with PdfPages(output / "io-scaling.pdf") as pdf:
@@ -180,14 +191,23 @@ def plot(summary, output):
             group = [row for row in rows if row["delay_ms"] == delay]
             lanes = sorted({row["lanes"] for row in group})
             requests = sorted({row["requests"] for row in group})
+            payloads = sorted({row["cpu_rounds"] for row in group})
             styles = make_series({row["series"] for row in group})
             suffix = f"-{delay}ms" if len(delays) > 1 else ""
-            save_figure(overview(group, styles, requests, lanes, delay), output,
-                        f"io-scaling-overview{suffix}", pdf)
-            for index in range(0, len(lanes), 4):
-                page = f"-{index // 4 + 1}" if len(lanes) > 4 else ""
-                save_figure(grid(group, styles, requests, lanes[index:index + 4], delay), output,
-                            f"io-scaling-complete{suffix}{page}", pdf)
+            if len(payloads) > 1:
+                fixed_requests = [row for row in group if row["requests"] == requests[-1]]
+                save_grids(fixed_requests, styles, payloads, lanes, delay, "cpu_rounds",
+                           f" · {requests[-1]:,} requests", output, f"io-cpu-work{suffix}", pdf)
+                if len(requests) == 1 and len(lanes) == 1:
+                    continue
+            for rounds in payloads:
+                fixed_payload = [row for row in group if row["cpu_rounds"] == rounds]
+                workload = f" · {rounds:,} CPU iterations per reply" if rounds or len(payloads) > 1 else ""
+                ending = f"{suffix}-{rounds}rounds" if len(payloads) > 1 else suffix
+                save_figure(overview(fixed_payload, styles, requests, lanes, delay, workload), output,
+                            f"io-scaling-overview{ending}", pdf)
+                save_grids(fixed_payload, styles, requests, lanes, delay, "requests",
+                           workload, output, f"io-scaling-complete{ending}", pdf)
 
 
 if __name__ == "__main__":

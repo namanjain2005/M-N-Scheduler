@@ -32,8 +32,9 @@ def run(binary, *args, timeout):
     return dict(field.split("=", 1) for field in result.stdout.split())
 
 
-def measure_io(binary, mode, requests, lanes, delay_ms, workers, *, timeout):
-    result = run(binary, "io", mode, requests, lanes, delay_ms, workers, timeout=timeout)
+def measure_io(binary, mode, requests, lanes, delay_ms, workers, *, timeout, cpu_rounds=0):
+    payload = (cpu_rounds,) if cpu_rounds else ()
+    result = run(binary, "io", mode, requests, lanes, delay_ms, workers, *payload, timeout=timeout)
     peak = int(result["peak_pending"])
     if int(result["requests"]) != requests or not 0 < peak <= lanes:
         raise ValueError(f"I/O count mismatch for {binary}, {mode}, {lanes} lanes: {result}")
@@ -50,6 +51,8 @@ def measure_io(binary, mode, requests, lanes, delay_ms, workers, *, timeout):
         "peak_pending": peak,
         "requests": requests,
         "delay_ms": delay_ms,
+        "cpu_rounds": cpu_rounds,
+        "checksum": result.get("checksum", ""),
     }
 
 

@@ -13,12 +13,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 
-enum Mode { SERIAL, GREEN, PTHREAD };
+enum Mode { SERIAL, GREEN, PTHREAD, REACTOR };
 enum { FIB_SPLIT_DEPTH = 6, FIB_SUBTREES = 1 << FIB_SPLIT_DEPTH };
 
 struct Work {
@@ -43,15 +44,15 @@ static void* runNativeWorker(void* arg){
     return NULL;
 }
 
-static bool runNative(struct Work* work, int workers){
+static bool runPthreads(void* (*entry)(void*), void* args, size_t argSize, int workers){
     pthread_t* threads = calloc((size_t)workers, sizeof(*threads));
     if (threads == NULL) {
         return false;
     }
-    atomic_init(&work->next, 0);
     int started = 0;
     for (; started < workers; started++) {
-        int error = pthread_create(&threads[started], NULL, runNativeWorker, work);
+        void* arg = (char*)args + (size_t)started * argSize;
+        int error = pthread_create(&threads[started], NULL, entry, arg);
         if (error != 0) {
             fprintf(stderr, "pthread_create: %s\n", strerror(error));
             break;
@@ -64,6 +65,11 @@ static bool runNative(struct Work* work, int workers){
     }
     free(threads);
     return started == workers;
+}
+
+static bool runNative(struct Work* work, int workers){
+    atomic_init(&work->next, 0);
+    return runPthreads(runNativeWorker, work, 0, workers);
 }
 
 static bool runGreen(struct Work* work, int workers){
@@ -172,6 +178,10 @@ struct IoLane {
     bool green;
     uint64_t* latency;
     int count;
+    int step;
+    int cpuRounds;
+    uint64_t started;
+    uint64_t payload;
 };
 
 struct IoServer {
@@ -181,6 +191,12 @@ struct IoServer {
     int requests;
     struct itimerspec delay;
     int peakPending;
+    bool completed;
+};
+
+struct ReactorShard {
+    struct IoLane* lanes;
+    int count;
     bool completed;
 };
 
@@ -200,25 +216,122 @@ static bool sendByte(int fd, unsigned char value){
     return result == sizeof(value);
 }
 
+static bool beginIoRequest(struct IoLane* lane){
+    lane->started = nowNs(CLOCK_MONOTONIC);
+    return sendByte(lane->client, (unsigned char)lane->step);
+}
+
+static bool finishIoRequest(struct IoLane* lane, unsigned char received){
+    if (received != (unsigned char)lane->step) {
+        return false;
+    }
+    uint64_t payload = lane->payload;
+    for (int i = 0; i < lane->cpuRounds; i++) {
+        payload ^= payload << 13;
+        payload ^= payload >> 7;
+        payload ^= payload << 17;
+    }
+    lane->payload = payload;
+    lane->latency[lane->step++] = nowNs(CLOCK_MONOTONIC) - lane->started;
+    return true;
+}
+
 static void runIoLane(void* arg){
     struct IoLane* lane = arg;
-    for (int i = 0; i < lane->count; i++) {
-        unsigned char sent = (unsigned char)i;
-        unsigned char received = 0;
-        uint64_t start = nowNs(CLOCK_MONOTONIC);
-        if (!sendByte(lane->client, sent)) {
-            break;
-        }
+    while (lane->step < lane->count && beginIoRequest(lane)) {
+        unsigned char received;
         ssize_t bytes = lane->green ? gt_read(lane->client, &received, sizeof(received))
                                     : readNative(lane->client, &received, sizeof(received));
-        if (bytes != sizeof(received) || received != sent) {
+        if (bytes != sizeof(received) || !finishIoRequest(lane, received)) {
             break;
         }
-        lane->latency[i] = nowNs(CLOCK_MONOTONIC) - start;
     }
-    if (lane->latency[lane->count - 1] == 0) {
+    if (lane->step != lane->count) {
         shutdown(lane->client, SHUT_RDWR);
     }
+}
+
+static bool runReactorLoop(int epollFd, const struct ReactorShard* shard){
+    for (int i = 0; i < shard->count; i++) {
+        struct IoLane* lane = &shard->lanes[i];
+        struct epoll_event event = {.events = EPOLLIN, .data.ptr = lane};
+        if (epoll_ctl(epollFd, EPOLL_CTL_ADD, lane->client, &event) != 0 || !beginIoRequest(lane)) {
+            return false;
+        }
+    }
+
+    struct epoll_event events[MAX_EVENT_WAITERS];
+    int active = shard->count;
+    while (active > 0) {
+        int ready = epoll_wait(epollFd, events, shard->count, -1);
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready < 0) {
+            return false;
+        }
+        for (int i = 0; i < ready; i++) {
+            struct IoLane* lane = events[i].data.ptr;
+            if (lane->step == lane->count) {
+                continue;
+            }
+            unsigned char received;
+            ssize_t bytes = readNative(lane->client, &received, sizeof(received));
+            if (bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+                !(events[i].events & (EPOLLERR | EPOLLHUP))) {
+                continue;
+            }
+            if (bytes != sizeof(received) || !finishIoRequest(lane, received)) {
+                return false;
+            }
+            if (lane->step == lane->count) {
+                active--;
+            } else if (!beginIoRequest(lane)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void shutdownClients(struct IoLane* lanes, int count){
+    for (int i = 0; i < count; i++) {
+        shutdown(lanes[i].client, SHUT_RDWR);
+    }
+}
+
+static void* runReactor(void* arg){
+    struct ReactorShard* shard = arg;
+    int epollFd = epoll_create1(EPOLL_CLOEXEC);
+    if (epollFd >= 0) {
+        shard->completed = runReactorLoop(epollFd, shard);
+        close(epollFd);
+    }
+    if (!shard->completed) {
+        shutdownClients(shard->lanes, shard->count);
+    }
+    return NULL;
+}
+
+static bool runReactors(const struct IoServer* server, int workers){
+    struct ReactorShard shards[MAX_WORKERS] = {0};
+    int offset = 0;
+    for (int i = 0; i < workers; i++) {
+        int count = server->count / workers + (i < server->count % workers);
+        shards[i] = (struct ReactorShard){.lanes = server->lanes + offset, .count = count};
+        offset += count;
+    }
+    if (workers == 1) {
+        runReactor(shards);
+    } else if (!runPthreads(runReactor, shards, sizeof(*shards), workers)) {
+        return false;
+    }
+    for (int i = 0; i < workers; i++) {
+        if (!shards[i].completed) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool serveRequests(struct IoServer* server){
@@ -275,7 +388,7 @@ static void* runIoServer(void* arg){
     return NULL;
 }
 
-static bool openIoLane(struct IoLane* lane){
+static bool openIoLane(struct IoLane* lane, enum Mode mode){
     int sockets[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) != 0) {
         perror("socketpair");
@@ -283,7 +396,7 @@ static bool openIoLane(struct IoLane* lane){
     }
     lane->client = sockets[0];
     lane->server = sockets[1];
-    if (lane->green && fcntl(lane->client, F_SETFL, O_NONBLOCK) != 0) {
+    if (mode != PTHREAD && fcntl(lane->client, F_SETFL, O_NONBLOCK) != 0) {
         perror("fcntl");
     } else {
         lane->timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
@@ -308,11 +421,9 @@ static bool timeIo(struct IoServer* server, enum Mode mode, int workers, uint64_
     struct Work work = {
         .run = runIoLane, .jobs = server->lanes, .jobSize = sizeof(*server->lanes), .count = server->count,
     };
-    bool ok = runWork(mode, &work, workers);
+    bool ok = mode == REACTOR ? runReactors(server, workers) : runWork(mode, &work, workers);
     if (!ok) {
-        for (int i = 0; i < server->count; i++) {
-            shutdown(server->lanes[i].client, SHUT_RDWR);
-        }
+        shutdownClients(server->lanes, server->count);
     }
     if (pthread_join(responder, NULL) != 0) {
         abort();
@@ -327,7 +438,7 @@ static int compareLatency(const void* a, const void* b){
     return (left > right) - (left < right);
 }
 
-static int benchmarkIo(enum Mode mode, int requests, int concurrency, int delayMs, int workers){
+static int benchmarkIo(enum Mode mode, int requests, int concurrency, int delayMs, int workers, int cpuRounds){
     struct IoLane* lanes = calloc((size_t)concurrency, sizeof(*lanes));
     struct pollfd* fds = calloc(2 * (size_t)concurrency, sizeof(*fds));
     uint64_t* latency = calloc((size_t)requests, sizeof(*latency));
@@ -341,10 +452,12 @@ static int benchmarkIo(enum Mode mode, int requests, int concurrency, int delayM
     for (; opened < concurrency; opened++) {
         struct IoLane* lane = &lanes[opened];
         lane->green = mode == GREEN;
+        lane->cpuRounds = cpuRounds;
+        lane->payload = (uint64_t)opened + 1;
         lane->count = requests / concurrency + (opened < requests % concurrency);
         lane->latency = latency + offset;
         offset += lane->count;
-        if (!openIoLane(lane)) {
+        if (!openIoLane(lane, mode)) {
             goto cleanup;
         }
         fds[2 * opened] = (struct pollfd){.fd = lane->server, .events = POLLIN};
@@ -368,9 +481,13 @@ static int benchmarkIo(enum Mode mode, int requests, int concurrency, int delayM
         goto cleanup;
     }
     size_t p95 = (size_t)requests - (size_t)requests / 20 - 1;
-    printf("elapsed_ms=%.6f cpu_ms=%.6f requests=%d peak_pending=%d p95_ms=%.6f\n",
+    uint64_t checksum = 0;
+    for (int i = 0; i < concurrency; i++) {
+        checksum += lanes[i].payload;
+    }
+    printf("elapsed_ms=%.6f cpu_ms=%.6f requests=%d peak_pending=%d p95_ms=%.6f checksum=%" PRIu64 "\n",
            milliseconds(elapsed), milliseconds(cpu), requests, server.peakPending,
-           milliseconds(latency[p95]));
+           milliseconds(latency[p95]), checksum);
     status = 0;
 
 cleanup:
@@ -385,43 +502,48 @@ cleanup:
     return status;
 }
 
-static int positiveInt(const char* text){
+static int nonnegativeInt(const char* text){
     char* end;
     errno = 0;
     long value = strtol(text, &end, 10);
-    return errno == 0 && end != text && *end == '\0' && value > 0 && value <= INT_MAX
-        ? (int)value : 0;
+    return errno == 0 && end != text && *end == '\0' && value >= 0 && value <= INT_MAX
+        ? (int)value : -1;
 }
 
 int main(int argc, char** argv){
     if (argc == 2 && strcmp(argv[1], "limits") == 0) {
-        printf("workers=%d concurrency=%d\n", MAX_WORKERS, MAX_EVENT_WAITERS);
+        printf("workers=%d concurrency=%d reactors=%d cpu_rounds=1\n",
+               MAX_WORKERS, MAX_EVENT_WAITERS, MAX_WORKERS);
         return 0;
     }
     if (argc >= 3) {
         enum Mode mode = strcmp(argv[2], "green") == 0 ? GREEN
-                         : strcmp(argv[2], "pthread") == 0 ? PTHREAD : SERIAL;
-        if (argc == 5 && strcmp(argv[1], "fib") == 0) {
-            int n = positiveInt(argv[3]);
-            int workers = positiveInt(argv[4]);
+                         : strcmp(argv[2], "pthread") == 0 ? PTHREAD
+                         : strcmp(argv[2], "reactor") == 0 ? REACTOR : SERIAL;
+        if (argc == 5 && mode != REACTOR && strcmp(argv[1], "fib") == 0) {
+            int n = nonnegativeInt(argv[3]);
+            int workers = nonnegativeInt(argv[4]);
             if (n > 0 && n <= 93 && workers > 0 && workers <= MAX_WORKERS
                 && (mode != SERIAL || (strcmp(argv[2], "serial") == 0 && workers == 1))) {
                 return benchmarkFibonacci(mode, n, workers);
             }
         }
-        if (argc == 7 && strcmp(argv[1], "io") == 0 && mode != SERIAL) {
-            int requests = positiveInt(argv[3]);
-            int concurrency = positiveInt(argv[4]);
-            int delayMs = positiveInt(argv[5]);
-            int workers = positiveInt(argv[6]);
+        if ((argc == 7 || argc == 8) && strcmp(argv[1], "io") == 0 && mode != SERIAL) {
+            int requests = nonnegativeInt(argv[3]);
+            int concurrency = nonnegativeInt(argv[4]);
+            int delayMs = nonnegativeInt(argv[5]);
+            int workers = nonnegativeInt(argv[6]);
+            int cpuRounds = argc == 8 ? nonnegativeInt(argv[7]) : 0;
+            bool validWorkers = mode == PTHREAD ? workers == concurrency
+                               : workers <= MAX_WORKERS && (mode == GREEN || workers <= concurrency);
             if (concurrency > 0 && concurrency <= requests && concurrency <= MAX_EVENT_WAITERS
-                && delayMs > 0 && workers > 0
-                && (mode == GREEN ? workers <= MAX_WORKERS : workers == concurrency)) {
-                return benchmarkIo(mode, requests, concurrency, delayMs, workers);
+                && delayMs > 0 && workers > 0 && validWorkers && cpuRounds >= 0) {
+                return benchmarkIo(mode, requests, concurrency, delayMs, workers, cpuRounds);
             }
         }
     }
     fprintf(stderr, "usage: %s fib serial|green|pthread n workers\n"
-                    "       %s io green|pthread requests concurrency delay_ms workers\n", argv[0], argv[0]);
+                    "       %s io green|pthread|reactor requests concurrency delay_ms workers [cpu_rounds]\n",
+            argv[0], argv[0]);
     return 2;
 }

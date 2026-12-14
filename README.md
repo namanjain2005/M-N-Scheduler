@@ -125,6 +125,12 @@ and pthread options. Select CPUs available on the benchmark host. To redraw
 from saved results, run `python3 benchmarks/plot_io_ablation.py /path/to/summary.csv`
 with Matplotlib available.
 
+For mixed I/O and CPU workloads, add `--cpu-rounds` to vary the work per
+reply and `--reactors` to include native epoll client threads. See the
+[mixed-load benchmark](docs/io-cpu-ablation.md) for the one-thread and
+equal-thread comparisons, the measured results, and the commands to
+reproduce them.
+
 ### Results on an Intel Core i3-3120M
 
 Linux x86-64, two physical cores and four logical CPUs, GCC 16.2.1 with

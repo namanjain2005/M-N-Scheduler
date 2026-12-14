@@ -35,6 +35,14 @@ class Case:
     requests: int
     lanes: int
     delay_ms: int
+    cpu_rounds: int
+
+
+def nonnegative_int(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("expected a nonnegative integer")
+    return number
 
 
 def variant_arg(value):
@@ -94,20 +102,29 @@ def make_cases(args, binaries):
             raise ValueError(f"{name} supports up to {limits['workers']} green workers")
         if max(args.lanes) > int(limits["concurrency"]):
             raise ValueError(f"{name} supports up to {limits['concurrency']} concurrent lanes")
+        if max(args.cpu_rounds) and limits.get("cpu_rounds") != "1":
+            raise ValueError(f"{name} lacks CPU payload support. Rebuild with the current benchmark driver.")
+        if name == "current" and args.reactors and max(args.reactors) > int(limits.get("reactors", 0)):
+            raise ValueError(f"current supports up to {limits.get('reactors', 0)} native epoll threads")
     if max(args.lanes) > min(args.requests):
         raise ValueError("Each lane count must fit the smallest request count")
+    if args.reactors and max(args.reactors) > min(args.lanes):
+        raise ValueError("Each native epoll thread count must fit the smallest lane count")
     cases = []
-    for requests, lanes, delay_ms in product(args.requests, args.lanes, args.delay_ms):
-        cases.extend(Case(variant, "green", workers, requests, lanes, delay_ms)
+    for requests, lanes, delay_ms, rounds in product(args.requests, args.lanes, args.delay_ms, args.cpu_rounds):
+        cases.extend(Case(variant, "green", workers, requests, lanes, delay_ms, rounds)
                      for variant, workers in product(binaries, args.workers))
         if not args.no_pthread:
-            cases.append(Case("current", "pthread", lanes, requests, lanes, delay_ms))
+            cases.append(Case("current", "pthread", lanes, requests, lanes, delay_ms, rounds))
+        cases.extend(Case("current", "reactor", workers, requests, lanes, delay_ms, rounds)
+                     for workers in args.reactors)
     return cases
 
 
 def measure(args, binaries, cases, output):
     rng = random.Random(args.seed)
     samples = {case: [] for case in cases}
+    checksums = {}
     with (output / "samples.csv").open("w", newline="") as stream:
         writer = None
         for round_number in range(1, args.warmup + args.repeats + 1):
@@ -118,7 +135,14 @@ def measure(args, binaries, cases, output):
                 try:
                     result = measure_io(binaries[case.variant], case.mode, case.requests,
                                         case.lanes, case.delay_ms, case.workers,
-                                        timeout=args.timeout)
+                                        timeout=args.timeout, cpu_rounds=case.cpu_rounds)
+                    checksum = result["checksum"]
+                    if case.cpu_rounds and not checksum:
+                        raise ValueError("Missing CPU payload checksum")
+                    if checksum:
+                        workload = case.requests, case.lanes, case.cpu_rounds
+                        if checksum != checksums.setdefault(workload, checksum):
+                            raise ValueError("CPU payload checksum mismatch")
                 except (KeyError, ValueError, subprocess.SubprocessError) as error:
                     detail = getattr(error, "stderr", "") or ""
                     raise ValueError(f"{case} failed in round {round_number}: {error}\n{detail}") from error
@@ -156,23 +180,25 @@ def main():
     parser.add_argument("--requests", nargs="+", type=positive_int, default=[512, 8192, 32768, 100000])
     parser.add_argument("--lanes", nargs="+", type=positive_int, default=[64, 128, 192, 256])
     parser.add_argument("--workers", nargs="+", type=positive_int, default=[1, 4])
+    parser.add_argument("--reactors", nargs="+", type=positive_int, default=[],
+                        help="native epoll client thread counts to include")
     parser.add_argument("--delay-ms", nargs="+", type=positive_int, default=[2])
+    parser.add_argument("--cpu-rounds", nargs="+", type=nonnegative_int, default=[0],
+                        help="CPU iterations per reply (default 0)")
     parser.add_argument("--repeats", type=positive_int, default=7)
-    parser.add_argument("--warmup", type=int, default=1, help="warm-up rounds per case (default 1)")
+    parser.add_argument("--warmup", type=nonnegative_int, default=1, help="warm-up rounds per case (default 1)")
     parser.add_argument("--seed", type=int, default=281)
     parser.add_argument("--timeout", type=positive_int, default=60, help="seconds per benchmark process")
     parser.add_argument("--cpus", help="CPU affinity list (taskset format), e.g. 0-3")
     parser.add_argument("--no-pthread", action="store_true", help="omit the pthread reference cases")
     parser.add_argument("--no-plot", action="store_true", help="save CSV results without Matplotlib")
     args = parser.parse_args()
-    if args.warmup < 0:
-        parser.error("warmup must be at least zero")
     variants = {"current": args.current}
     for name, path in args.variant:
         if name in variants:
             parser.error(f"duplicate variant name: {name}")
         variants[name] = path
-    for argument in ("requests", "lanes", "workers", "delay_ms"):
+    for argument in ("requests", "lanes", "workers", "reactors", "delay_ms", "cpu_rounds"):
         setattr(args, argument, sorted(set(getattr(args, argument))))
 
     try:
@@ -188,7 +214,7 @@ def main():
             "platform": platform.platform(),
             "cpu_affinity": sorted(os.sched_getaffinity(0)),
             "arguments": {key: getattr(args, key) for key in
-                          ("requests", "lanes", "workers", "delay_ms", "repeats",
+                          ("requests", "lanes", "workers", "reactors", "delay_ms", "cpu_rounds", "repeats",
                            "warmup", "seed", "timeout", "no_pthread")},
             "binaries": artifacts,
         }
