@@ -1,4 +1,5 @@
+build/
 *.o
-mnscheduler
-scheduler_tests
-scheduler_benchmark
+/mnscheduler
+/scheduler_tests
+/scheduler_benchmark

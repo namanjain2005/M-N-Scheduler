@@ -1,49 +1,79 @@
 CC := gcc
-CFLAGS := -Wall -Wextra -Wpedantic -g -I.
+CFLAGS := -Wall -Wextra -Wpedantic -g -Iinclude/mnscheduler -I.
 LDFLAGS := -pthread
 
-RUNTIME_SRCS := GreenThread.c RunQueue.c VM.c Worker.c
-SRCS := main.c $(RUNTIME_SRCS)
-OBJS := $(SRCS:.c=.o)
-TARGET := mnscheduler
-TEST_TARGET := scheduler_tests
+BUILD_DIR := build
+BIN_DIR := $(BUILD_DIR)/bin
+PROFILE_DIR := $(BUILD_DIR)/profiling
+
+RUNTIME_SRCS := src/GreenThread.c src/RunQueue.c src/VM.c src/Worker.c
+APP_SRCS := app/main.c
 TEST_SRCS := tests/scheduler_tests.c $(RUNTIME_SRCS)
-TEST_OBJS := $(TEST_SRCS:.c=.o)
-BENCH_TARGET := scheduler_benchmark
 BENCH_SRCS := benchmarks/scheduler_benchmark.c benchmarks/benchmark_workloads.c $(RUNTIME_SRCS)
-BENCH_OBJS := $(BENCH_SRCS:.c=.o)
+SRCS := $(APP_SRCS) $(RUNTIME_SRCS)
 
-.PHONY: all clean run test bench
+APP_BIN := $(BIN_DIR)/mnscheduler
+TEST_BIN := $(BIN_DIR)/scheduler_tests
+BENCH_BIN := $(BIN_DIR)/scheduler_benchmark
+APP_OBJS := $(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(APP_SRCS) $(RUNTIME_SRCS))
+TEST_OBJS := $(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(TEST_SRCS))
+BENCH_OBJS := $(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(BENCH_SRCS))
+PROFILE_FLAGS := -pg
 
-all: $(TARGET)
+.PHONY: all clean run test bench flamegraph-main flamegraph-bench flamegraph-test flamegraph-all
 
-$(TARGET): $(OBJS)
-	$(CC) $(OBJS) $(LDFLAGS) -o $(TARGET)
+all: $(APP_BIN)
 
-%.o: %.c
+$(APP_BIN): $(APP_OBJS)
+	@mkdir -p $(@D)
+	$(CC) $^ $(LDFLAGS) -o $@
+
+$(TEST_BIN): $(TEST_OBJS)
+	@mkdir -p $(@D)
+	$(CC) $^ $(LDFLAGS) -o $@
+
+$(BENCH_BIN): $(BENCH_OBJS)
+	@mkdir -p $(@D)
+	$(CC) $^ $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/obj/%.o: %.c
+	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-run: $(TARGET)
-	./$(TARGET)
+run: $(APP_BIN)
+	./$(APP_BIN)
 
-test: $(TEST_TARGET)
-	./$(TEST_TARGET)
+test: $(TEST_BIN)
+	./$(TEST_BIN)
 
-$(TEST_TARGET): $(TEST_OBJS)
-	$(CC) $(TEST_OBJS) $(LDFLAGS) -o $(TEST_TARGET)
+bench: $(BENCH_BIN)
+	./$(BENCH_BIN) green switch 32 1000 4
+	./$(BENCH_BIN) pthread switch 32 1000
+	./$(BENCH_BIN) green sleep 128 1 4
+	./$(BENCH_BIN) pthread sleep 128 1
+	./$(BENCH_BIN) green fib 4 10 4
+	./$(BENCH_BIN) pthread fib 4 20
+	./$(BENCH_BIN) green io 8 64 4096 4
+	./$(BENCH_BIN) pthread io 8 64 4096
 
-bench: $(BENCH_TARGET)
-	./$(BENCH_TARGET) green switch 32 1000 4
-	./$(BENCH_TARGET) pthread switch 32 1000
-	./$(BENCH_TARGET) green sleep 128 1 4
-	./$(BENCH_TARGET) pthread sleep 128 1
-	./$(BENCH_TARGET) green fib 4 10 4
-	./$(BENCH_TARGET) pthread fib 4 20
-	./$(BENCH_TARGET) green io 8 64 4096 4
-	./$(BENCH_TARGET) pthread io 8 64 4096
+flamegraph-main:
+	@mkdir -p $(PROFILE_DIR)
+	$(CC) $(CFLAGS) $(PROFILE_FLAGS) $(SRCS) $(LDFLAGS) -o $(PROFILE_DIR)/mnscheduler_prof
+	python3 tools/scripts/generate_flamegraph.py --binary ./$(PROFILE_DIR)/mnscheduler_prof --output $(PROFILE_DIR)/flamegraph_main.svg --title "MNScheduler Main execution"
 
-$(BENCH_TARGET): $(BENCH_OBJS)
-	$(CC) $(BENCH_OBJS) $(LDFLAGS) -o $(BENCH_TARGET)
+flamegraph-bench:
+	@mkdir -p $(PROFILE_DIR)
+	$(CC) $(CFLAGS) $(PROFILE_FLAGS) $(BENCH_SRCS) $(LDFLAGS) -o $(PROFILE_DIR)/scheduler_benchmark_prof
+	python3 tools/scripts/generate_flamegraph.py --binary ./$(PROFILE_DIR)/scheduler_benchmark_prof --output $(PROFILE_DIR)/flamegraph_bench_switch.svg --title "MNScheduler Benchmark - Switch" green switch 32 100000 4
+	python3 tools/scripts/generate_flamegraph.py --binary ./$(PROFILE_DIR)/scheduler_benchmark_prof --output $(PROFILE_DIR)/flamegraph_bench_fib.svg --title "MNScheduler Benchmark - Fibonacci" green fib 4 25 4
+	python3 tools/scripts/generate_flamegraph.py --binary ./$(PROFILE_DIR)/scheduler_benchmark_prof --output $(PROFILE_DIR)/flamegraph_bench_io.svg --title "MNScheduler Benchmark - IO" green io 8 64 4096 4
+
+flamegraph-test:
+	@mkdir -p $(PROFILE_DIR)
+	$(CC) $(CFLAGS) $(PROFILE_FLAGS) $(TEST_SRCS) $(LDFLAGS) -o $(PROFILE_DIR)/scheduler_tests_prof
+	python3 tools/scripts/generate_flamegraph.py --binary ./$(PROFILE_DIR)/scheduler_tests_prof --output $(PROFILE_DIR)/flamegraph_test.svg --title "MNScheduler Unit Tests"
+
+flamegraph-all: flamegraph-main flamegraph-bench flamegraph-test
 
 clean:
-	rm -f $(OBJS) $(TEST_OBJS) $(BENCH_OBJS) $(TARGET) $(TEST_TARGET) $(BENCH_TARGET)
+	rm -rf $(BUILD_DIR)

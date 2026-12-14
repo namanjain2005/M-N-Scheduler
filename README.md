@@ -9,6 +9,16 @@ deques, half-queue stealing, and scheduler-managed event waits.
 make run
 ```
 
+## Project layout
+
+- `app/` contains the runnable demo.
+- `src/` and `include/mnscheduler/` contain the runtime implementation and public headers.
+- `tests/` and `benchmarks/` contain correctness checks and performance drivers.
+- `docs/` contains design notes and benchmark reports.
+- `tools/` contains profiling scripts and the vendored FlameGraph utility.
+- `build/` holds generated binaries, object files, and profiling output. Remove it with `make clean`.
+- `artifacts/` preserves profiling and build outputs generated before this layout change.
+
 The demo starts four OS worker threads and runs a simulated crawler:
 
 - a coordinator spawns many fetch and fake-network green threads

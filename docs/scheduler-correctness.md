@@ -11,7 +11,7 @@ scheduler transitions that depend on it.
   creating workers, and each worker passes through it before dispatching.
   Submissions from outside a running VM go to the shared queue. The manual
   runner is for a quiescent VM.
-  [VM.c](../VM.c) · [Worker.c](../Worker.c)
+  [VM.c](../src/VM.c) · [Worker.c](../src/Worker.c)
 - `globalLock` protects the shared ring, overflow list, external admission,
   and lifecycle transitions. The event path can take it while holding
   `eventLock` to post a wakeup. Dispatch polls events before checking the
@@ -24,7 +24,7 @@ scheduler transitions that depend on it.
   the atomic index and slot types.
 - A task can set `READY` or `WAITING` while it still owns its stack. The
   scheduler publishes it after the context switch, as described in §2 and
-  §3. [GreenThread.c](../GreenThread.c)
+  §3. [GreenThread.c](../src/GreenThread.c)
 
 ## 1. A thief cannot take a new entry before publication
 
@@ -36,7 +36,7 @@ in the hypothetical release sequence headed by it. The owner can lower
 `bottom` later and a thief that acquires that same-owner store still
 sees the earlier initialization for any entry the store leaves visible.
 Preloaded tasks are also ordered by the startup handoff.
-[RunQueue.c](../RunQueue.c#L52) ·
+[RunQueue.c](../src/RunQueue.c#L52) ·
 [C11 draft N1570 §7.17.4](https://www.sigbus.info/n1570#7.17.4)
 
 For a push at logical index `i`, a thief sampling the old `bottom == i`
@@ -66,7 +66,7 @@ This uses the C11 rules for a load after an SC fence and for a store and
 load separated by two ordered SC fences. The comparisons in the table use
 logical indices. The code uses unsigned distances so crossing zero leaves
 the comparison intact within the ring's distance bound.
-[RunQueue.c](../RunQueue.c#L72) ·
+[RunQueue.c](../src/RunQueue.c#L72) ·
 [C11 draft N1570 §7.17.3](https://www.sigbus.info/n1570#7.17.3) ·
 [Lê et al., *Correct and Efficient Work-Stealing for Weak Memory Models*, §5](https://fzn.fr/readings/ppopp13.pdf)
 
@@ -99,7 +99,7 @@ goes straight to dispatch. For example, with `[A, B, C, D, E]`, after the
 thief takes `A`, the owner can pop `E, D, C` while leaving `top` unchanged.
 The thief can then take `B`, and its next sample rejects `C` unless the
 owner has since published a new entry there. The original sample sets a
-size limit for the sequence of claims. [RunQueue.c](../RunQueue.c#L131)
+size limit for the sequence of claims. [RunQueue.c](../src/RunQueue.c#L131)
 
 **One enqueue per ready transition.** A fresh task's `queued` flag and
 active count are set before it becomes visible. For an existing task, the
@@ -109,7 +109,7 @@ before dispatch. A batch can temporarily hold tasks between queues, and a
 publisher can temporarily hold a task before enqueue. Both keep exclusive
 ownership of those tasks until publication. The shared queue applies the
 same task ownership rules with its mutations serialized by `globalLock`.
-[VM.c](../VM.c) · [Worker.c](../Worker.c)
+[VM.c](../src/VM.c) · [Worker.c](../src/Worker.c)
 
 ## 3. A parked stack cannot be resumed before its context is saved
 
@@ -119,8 +119,8 @@ For one park, define two completion events. **S** is the scheduler reaching
 registration and recording readiness or an error. A successfully registered
 wait has at most one E because detachment clears the active slot under
 `eventLock` and later deliveries must match both active slot and generation.
-The worker has one S for that park. [Worker.c](../Worker.c#L93) ·
-[VM.c](../VM.c#L443) · [VM.c](../VM.c#L616)
+The worker has one S for that park. [Worker.c](../src/Worker.c#L93) ·
+[VM.c](../src/VM.c#L443) · [VM.c](../src/VM.c#L616)
 
 The running green thread initializes `parkHandoff` to false before it
 registers. Each arrival exchanges true into the flag. The atomic exchanges
@@ -140,7 +140,7 @@ arrives first, its release exchange publishes the context save to the event
 handler's acquire exchange. If the event arrives first, its release exchange
 publishes the event result to the scheduler's acquire exchange. The enqueue
 then passes the result to the next worker through the shared queue's
-`globalLock`. [VM.c](../VM.c#L136) · [GreenThread.c](../GreenThread.c#L140) ·
+`globalLock`. [VM.c](../src/VM.c#L136) · [GreenThread.c](../src/GreenThread.c#L140) ·
 [C11 draft N1570 §7.17.3](https://www.sigbus.info/n1570#7.17.3)
 
 **Failed park.** When `swapcontext()` returns an error on the green stack,
@@ -148,13 +148,13 @@ S never happened. `vm_abort_park()` takes `eventLock` and either removes the
 active registration or follows an E that already acted as the first arrival.
 After rollback, the active record is gone and neither branch has assigned
 publication rights. The calling green thread is still running and returns
-the original error. [GreenThread.c](../GreenThread.c#L162) ·
-[VM.c](../VM.c#L552)
+the original error. [GreenThread.c](../src/GreenThread.c#L162) ·
+[VM.c](../src/VM.c#L552)
 
 The generation check assumes an old kernel event cannot survive until the
 same slot reuses the same 32-bit generation. The counter and this bound are
-part of the event identity contract. [VM.c](../VM.c#L398) ·
-[VM.c](../VM.c#L616)
+part of the event identity contract. [VM.c](../src/VM.c#L398) ·
+[VM.c](../src/VM.c#L616)
 
 ## 4. A full ready ring cannot discard an admitted task
 
@@ -177,8 +177,8 @@ pressure alone cannot discard it, and a new arrival stays behind older global
 entries. Submissions from outside a running VM use the same shared path.
 A spawn to a local deque can return `EAGAIN` when its capacity check sees
 a full deque. In that case, the enqueue writes no slot and spawn rolls back
-its active count reservation before returning. [VM.c](../VM.c) ·
-[Worker.c](../Worker.c)
+its active count reservation before returning. [VM.c](../src/VM.c) ·
+[Worker.c](../src/Worker.c)
 
 ## 5. A submission cannot slip past the idle shutdown decision
 
@@ -196,8 +196,8 @@ worker count checks. During a run, the only way to admit work from zero is
 the external path, which also orders that increment before a later idle
 recheck under the lock. When the VM returns to `VM_IDLE` after joins,
 submissions belong to the next run. A shutdown caused by a runtime error
-can leave admitted work pending for teardown. [VM.c](../VM.c) ·
-[Worker.c](../Worker.c)
+can leave admitted work pending for teardown. [VM.c](../src/VM.c) ·
+[Worker.c](../src/Worker.c)
 
 **Partial startup.** The creator holds `globalLock` across the creation
 loop and records the number of created workers. Every worker checks the
@@ -205,7 +205,7 @@ run state after acquiring that lock. If a creation fails, the state is
 `VM_STOPPING` before any worker gets past the gate, so none dispatches.
 Each started worker decrements `liveWorkers` under the lock on exit.
 `vm_run()` waits for zero and attempts every corresponding join before
-returning. [VM.c](../VM.c) · [Worker.c](../Worker.c)
+returning. [VM.c](../src/VM.c) · [Worker.c](../src/Worker.c)
 
 ## 6. A busy local queue cannot suppress global checks indefinitely
 
@@ -218,7 +218,7 @@ global entries ahead and a worker keeps making completed searches, at most
 `61 × (k + 1)` of that worker's subsequent searches are needed to select the
 item or have another worker select it first. The bound is in scheduler
 searches. A cooperative task can occupy its worker until it yields, parks,
-or returns. [Worker.c](../Worker.c#L140)
+or returns. [Worker.c](../src/Worker.c#L140)
 
 ## 7. Forced interleavings
 

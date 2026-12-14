@@ -51,7 +51,7 @@ static void pauseAt(enum Stage stage, struct RunQueue* queue){
 
 // Compile the production algorithm with pauses at its actual operation boundaries.
 #define RUN_QUEUE_PROBE(stage, queue) pauseAt(stage, queue)
-#include "../RunQueue.c"
+#include "../src/RunQueue.c"
 
 static void* act(void* arg){
     struct Probe* probe = arg;

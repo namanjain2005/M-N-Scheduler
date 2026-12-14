@@ -3,7 +3,7 @@
 Half-queue stealing reduced successful victim-queue transfers by about 26–35×
 when all work started on one worker. Median wall times were close in the
 workloads below. Both builds acquire the VM's `queueLock` on each dispatch.
-[Worker.c](../Worker.c#L139)
+[Worker.c](../src/Worker.c#L139)
 
 ## Setup
 
@@ -42,7 +42,7 @@ Separate instrumented runs counted each successful return from
 `worker_steal_from_other()`. One batch counts as one transfer, regardless of
 its size. The counter was updated under the existing queue lock and read
 after all workers joined. These are medians and full ranges from 31
-concentrated runs per case. [Worker.c](../Worker.c#L139)
+concentrated runs per case. [Worker.c](../src/Worker.c#L139)
 
 | Iterations per job | Single-task steal | Half-queue steal |
 | ---: | ---: | ---: |
