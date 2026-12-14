@@ -7,7 +7,8 @@ BUILD_DIR := build
 BIN_DIR := $(BUILD_DIR)/bin
 PROFILE_DIR := $(BUILD_DIR)/profiling
 
-RUNTIME_SRCS := src/GreenThread.c src/RunQueue.c src/VM.c src/Worker.c
+RUNTIME_SRCS := src/GreenThread.c src/RunQueue.c src/GlobalRunQueue.c src/VM.c src/Worker.c
+RUNTIME_HEADERS := $(wildcard include/mnscheduler/*.h)
 APP_SRCS := app/main.c
 TEST_SRCS := tests/scheduler_tests.c $(RUNTIME_SRCS)
 BENCH_SRCS := benchmarks/scheduler_benchmark.c benchmarks/benchmark_workloads.c $(RUNTIME_SRCS)
@@ -37,7 +38,7 @@ $(BENCH_BIN): $(BENCH_OBJS)
 	@mkdir -p $(@D)
 	$(CC) $^ $(LDFLAGS) -o $@
 
-$(BUILD_DIR)/obj/%.o: %.c
+$(BUILD_DIR)/obj/%.o: %.c $(RUNTIME_HEADERS)
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) -c $< -o $@
 

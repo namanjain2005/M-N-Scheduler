@@ -113,7 +113,7 @@ static struct GreenThread* pollReadyThread(struct VM* vm){
 
     for (int i = 0; i < 20 && gt == NULL; i++) {
         vm_process_events(vm);
-        gt = stealRunQueue(&vm->globalQueue);
+        gt = dequeueGlobalRunQueue(&vm->globalQueue);
         if (gt == NULL) {
             sleepOneMillisecond();
         }
@@ -204,7 +204,7 @@ static void test_register_sleep_uses_fd_waiters_and_wakes_once(void){
     CHECK_EQ_INT(countFreeFdWaiters(&vm), MAX_EVENT_WAITERS);
 
     vm_process_events(&vm);
-    CHECK(stealRunQueue(&vm.globalQueue) == NULL);
+    CHECK(dequeueGlobalRunQueue(&vm.globalQueue) == NULL);
 
     gt_destroy(ready);
     vm_destroy(&vm);
@@ -363,7 +363,7 @@ static int registerAndPollReadable(struct VM* vm, struct GreenThread* gt, void* 
 
     vm_process_events(vm);
     CHECK_EQ_INT(activeFdWaiterCount(vm), 0);
-    CHECK(isRunQueueEmpty(&vm->globalQueue));
+    CHECK(isGlobalRunQueueEmpty(&vm->globalQueue));
     return 0;
 }
 
@@ -421,7 +421,7 @@ static void test_readiness_before_park_is_deferred_until_context_is_saved(void){
             CHECK(vm_spawn(&vm, waitOnReadyPipe, &task) > 0);
             CHECK_EQ_INT(vm_run(&vm), 0);
             CHECK_EQ_INT(task.completedWaits, 2);
-            CHECK(isRunQueueEmpty(&vm.globalQueue));
+            CHECK(isGlobalRunQueueEmpty(&vm.globalQueue));
             checkDirectRunnerCompletesPark(&vm, fds[0]);
         }
         vm_destroy(&vm);
@@ -630,8 +630,7 @@ static void test_spawn_from_outside_running_vm_uses_shared_queue(void){
                 CHECK(vm_spawn(&vm, countExternalSpawn, &test) > 0);
             }
             CHECK(isRunQueueEmpty(vm.workers[0].run_queue));
-            CHECK(!isRunQueueEmpty(&vm.globalQueue));
-            CHECK(vm.overflowHead != NULL);
+            CHECK(!isGlobalRunQueueEmpty(&vm.globalQueue));
         }
         atomic_store_explicit(&test.release, true, memory_order_release);
         CHECK_EQ_INT(pthread_join(runner, NULL), 0);
@@ -954,6 +953,45 @@ static void test_run_queue_supports_chase_lev_push_pop_and_steal(void){
     gt_destroy(third);
 }
 
+static void test_global_run_queue_preserves_fifo_across_overflow(void){
+    struct GlobalRunQueue queue;
+    struct RunQueue local;
+    struct GreenThread tasks[6] = {0};
+
+    int result = initGlobalRunQueue(&queue, 2);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        return;
+    }
+    result = initRunQueue(&local, 2);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        destroyGlobalRunQueue(&queue);
+        return;
+    }
+
+    CHECK(isGlobalRunQueueEmpty(&queue));
+    for (int i = 0; i < 5; i++) {
+        CHECK_EQ_INT(enqueueGlobalRunQueue(&queue, &tasks[i]), 0);
+    }
+    CHECK(dequeueGlobalRunQueue(&queue) == &tasks[0]);
+    // The ring now has space, but the new entry joins the existing overflow.
+    CHECK_EQ_INT(enqueueGlobalRunQueue(&queue, &tasks[5]), 0);
+    CHECK(stealHalfGlobalRunQueue(&queue, &local) == &tasks[1]);
+    CHECK(!isGlobalRunQueueEmpty(&queue));
+    // A full destination still allows the first entry to be returned.
+    CHECK(stealHalfGlobalRunQueue(&queue, &local) == &tasks[4]);
+    CHECK(dequeueRunQueue(&local) == &tasks[3]);
+    CHECK(dequeueRunQueue(&local) == &tasks[2]);
+    CHECK(stealGlobalRunQueue(&queue) == &tasks[5]);
+    CHECK(isGlobalRunQueueEmpty(&queue));
+    CHECK(stealHalfGlobalRunQueue(&queue, &local) == NULL);
+    CHECK(dequeueGlobalRunQueue(&queue) == NULL);
+
+    destroyRunQueue(&local);
+    destroyGlobalRunQueue(&queue);
+}
+
 static void test_run_queue_preserves_entries_across_index_rollover(void){
     struct RunQueue queue;
     struct GreenThread tasks[3] = {0};
@@ -1195,6 +1233,7 @@ int main(void){
     RUN_TEST(test_vm_run_integrates_sleep_read_spawn_and_yield);
     RUN_TEST(test_vm_run_handles_many_simultaneous_fd_waits);
     RUN_TEST(test_run_queue_supports_chase_lev_push_pop_and_steal);
+    RUN_TEST(test_global_run_queue_preserves_fifo_across_overflow);
     RUN_TEST(test_run_queue_preserves_entries_across_index_rollover);
     RUN_TEST(test_idle_worker_steals_oldest_half);
     RUN_TEST(test_half_steal_respects_capacity_across_index_rollover);

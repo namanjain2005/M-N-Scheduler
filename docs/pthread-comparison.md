@@ -76,8 +76,12 @@ mkdir -p "$work/local/include/mnscheduler" &&
 cp src/*.c "$work/local/" &&
 cp include/mnscheduler/*.h "$work/local/include/mnscheduler/" &&
 for version in base local; do
+    runtime=("$work/$version"/{GreenThread,RunQueue,VM,Worker}.c)
+    if [[ "$version" == local ]]; then
+        runtime+=("$work/$version/GlobalRunQueue.c")
+    fi
     gcc -O2 -std=gnu11 -pthread -I "$work/$version" -I "$work/$version/include" benchmarks/pthread_comparison.c \
-        "$work/$version"/{GreenThread,RunQueue,VM,Worker}.c -o "$work/$version/comparison" || exit
+        "${runtime[@]}" -o "$work/$version/comparison" || exit
 done &&
 printf '%s\n' "$work" &&
 python3 - "$work" <<'PY'

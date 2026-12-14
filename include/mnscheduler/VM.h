@@ -1,7 +1,7 @@
 #ifndef VM_H
 #define VM_H
 
-#include "RunQueue.h"
+#include "GlobalRunQueue.h"
 #include "Worker.h"
 #include <stdatomic.h>
 #include <pthread.h>
@@ -31,12 +31,12 @@ struct VM {
     int* fdToWaiter;
     int fdToWaiterSize;
     struct Worker workers[MAX_WORKERS];
-    struct RunQueue globalQueue;
+    struct GlobalRunQueue globalQueue;
     pthread_mutex_t eventLock;
-    // Serializes the shared ready queue, external admission, and lifecycle.
-    pthread_mutex_t globalLock;
+    // Serializes external admission and VM lifecycle transitions.
+    pthread_mutex_t lifecycleLock;
     pthread_cond_t workersExited;
-    _Atomic enum VMRunState runState; // Changed under globalLock.
+    _Atomic enum VMRunState runState; // Changed under lifecycleLock.
     int liveWorkers;
     atomic_int runError;
     struct FdWaiter* fdWaiters;
@@ -47,8 +47,6 @@ struct VM {
     atomic_int nextThreadId;
     atomic_int nextSpawnWorker;
     atomic_int activeThreadCount;
-    struct GreenThread* overflowHead;
-    struct GreenThread* overflowTail;
 };
 
 int vm_init(struct VM* vm, int workerCount);
@@ -61,8 +59,6 @@ int vm_register_readable(struct VM* vm, struct GreenThread* gt, int fd);
 void vm_abort_park(struct VM* vm, struct GreenThread* gt);
 int vm_close_fd(struct VM* vm, int fd);
 int vm_enqueue_ready_thread(struct VM* vm, struct GreenThread* gt);
-void vm_enqueue_global(struct VM* vm, struct GreenThread* gt);
-struct GreenThread* vm_dequeue_global(struct VM* vm);
 void vm_complete_park(struct VM* vm, struct GreenThread* gt);
 void vm_process_events(struct VM* vm);
 

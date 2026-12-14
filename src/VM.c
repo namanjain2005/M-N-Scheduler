@@ -90,49 +90,6 @@ static void releaseFdWaiterLocked(struct VM *vm, int index) {
   vm->freeFdWaiterHead = index;
 }
 
-static void vm_enqueue_global_locked(struct VM *vm, struct GreenThread *gt) {
-  // Once overflow starts, append new arrivals behind the existing backlog.
-  if (vm->overflowHead == NULL && enqueueRunQueue(&vm->globalQueue, gt) == 0) {
-    return;
-  }
-
-  gt->overflowNext = NULL;
-  if (vm->overflowTail == NULL) {
-    vm->overflowHead = gt;
-  } else {
-    vm->overflowTail->overflowNext = gt;
-  }
-  vm->overflowTail = gt;
-}
-
-static struct GreenThread *vm_dequeue_global_locked(struct VM *vm) {
-  struct GreenThread *gt = stealRunQueue(&vm->globalQueue);
-  if (gt != NULL || vm->overflowHead == NULL) {
-    return gt;
-  }
-
-  gt = vm->overflowHead;
-  vm->overflowHead = gt->overflowNext;
-  if (vm->overflowHead == NULL) {
-    vm->overflowTail = NULL;
-  }
-  gt->overflowNext = NULL;
-  return gt;
-}
-
-void vm_enqueue_global(struct VM *vm, struct GreenThread *gt) {
-  pthread_mutex_lock(&vm->globalLock);
-  vm_enqueue_global_locked(vm, gt);
-  pthread_mutex_unlock(&vm->globalLock);
-}
-
-struct GreenThread *vm_dequeue_global(struct VM *vm) {
-  pthread_mutex_lock(&vm->globalLock);
-  struct GreenThread *gt = vm_dequeue_global_locked(vm);
-  pthread_mutex_unlock(&vm->globalLock);
-  return gt;
-}
-
 void vm_complete_park(struct VM *vm, struct GreenThread *gt) {
   // The scheduler arrives after saving the context, and the event handler
   // arrives after consuming readiness. Only the second arrival can enqueue.
@@ -148,13 +105,11 @@ int vm_enqueue_ready_thread(struct VM *vm, struct GreenThread *gt) {
     return -1;
   }
 
-  pthread_mutex_lock(&vm->globalLock);
   int expectedQueued = 0;
   if (atomic_compare_exchange_strong(&gt->queued, &expectedQueued, 1)) {
     gt_mark_ready(gt);
-    vm_enqueue_global_locked(vm, gt);
+    return enqueueGlobalRunQueue(&vm->globalQueue, gt);
   }
-  pthread_mutex_unlock(&vm->globalLock);
   return 0;
 }
 
@@ -172,8 +127,6 @@ int vm_init(struct VM *vm, int workerCount) {
   vm->fdWaiterCapacity = 0;
   vm->readableWaiterCount = 0;
   vm->nextFdValidationNs = 0;
-  vm->overflowHead = NULL;
-  vm->overflowTail = NULL;
   atomic_init(&vm->runState, VM_IDLE);
   vm->liveWorkers = 0;
   atomic_init(&vm->nextThreadId, 1);
@@ -188,7 +141,7 @@ int vm_init(struct VM *vm, int workerCount) {
   }
 
   int error = 0;
-  if (initRunQueue(&vm->globalQueue, MAX_QUEUE_SIZE) != 0) {
+  if (initGlobalRunQueue(&vm->globalQueue, MAX_QUEUE_SIZE) != 0) {
     error = errno;
     goto close_epoll;
   }
@@ -200,13 +153,13 @@ int vm_init(struct VM *vm, int workerCount) {
   if (error != 0) {
     goto free_waiters;
   }
-  error = pthread_mutex_init(&vm->globalLock, NULL);
+  error = pthread_mutex_init(&vm->lifecycleLock, NULL);
   if (error != 0) {
     goto destroy_event_lock;
   }
   error = pthread_cond_init(&vm->workersExited, NULL);
   if (error != 0) {
-    goto destroy_global_lock;
+    goto destroy_lifecycle_lock;
   }
 
   int initialized = 0;
@@ -223,15 +176,15 @@ destroy_workers:
     worker_destroy(&vm->workers[--initialized]);
   }
   pthread_cond_destroy(&vm->workersExited);
-destroy_global_lock:
-  pthread_mutex_destroy(&vm->globalLock);
+destroy_lifecycle_lock:
+  pthread_mutex_destroy(&vm->lifecycleLock);
 destroy_event_lock:
   pthread_mutex_destroy(&vm->eventLock);
 free_waiters:
   free(vm->fdWaiters);
   vm->fdWaiters = NULL;
 destroy_global:
-  destroyRunQueue(&vm->globalQueue);
+  destroyGlobalRunQueue(&vm->globalQueue);
 close_epoll:
   close(vm->epollFd);
   vm->epollFd = -1;
@@ -270,7 +223,7 @@ int vm_spawn(struct VM *vm, GreenThreadFn fn, void *arg) {
     // The running parent is already counted, so idle shutdown cannot win.
     error = vm_admit_local(vm, current, gt);
   } else {
-    pthread_mutex_lock(&vm->globalLock);
+    pthread_mutex_lock(&vm->lifecycleLock);
     enum VMRunState state = atomic_load_explicit(&vm->runState, memory_order_relaxed);
     if (state == VM_STOPPING) {
       error = ESHUTDOWN;
@@ -285,9 +238,9 @@ int vm_spawn(struct VM *vm, GreenThreadFn fn, void *arg) {
       error = vm_admit_local(vm, target, gt);
     } else {
       atomic_fetch_add_explicit(&vm->activeThreadCount, 1, memory_order_relaxed);
-      vm_enqueue_global_locked(vm, gt);
+      enqueueGlobalRunQueue(&vm->globalQueue, gt);
     }
-    pthread_mutex_unlock(&vm->globalLock);
+    pthread_mutex_unlock(&vm->lifecycleLock);
   }
   if (error != 0) {
     gt_destroy(gt);
@@ -303,16 +256,16 @@ int vm_run(struct VM *vm) {
     return -1;
   }
 
-  pthread_mutex_lock(&vm->globalLock);
+  pthread_mutex_lock(&vm->lifecycleLock);
   if (vm->runState != VM_IDLE) {
-    pthread_mutex_unlock(&vm->globalLock);
+    pthread_mutex_unlock(&vm->lifecycleLock);
     errno = EBUSY;
     return -1;
   }
   vm->runState = VM_STARTING;
   atomic_store_explicit(&vm->runError, 0, memory_order_relaxed);
 
-  // Workers enter through globalLock, after the startup outcome is known.
+  // Workers enter through lifecycleLock, after the startup outcome is known.
   int started = 0;
   int error = 0;
   for (; started < vm->workerCount; started++) {
@@ -325,9 +278,9 @@ int vm_run(struct VM *vm) {
   vm->liveWorkers = started;
   vm->runState = error == 0 ? VM_RUNNING : VM_STOPPING;
   while (vm->liveWorkers > 0) {
-    pthread_cond_wait(&vm->workersExited, &vm->globalLock);
+    pthread_cond_wait(&vm->workersExited, &vm->lifecycleLock);
   }
-  pthread_mutex_unlock(&vm->globalLock);
+  pthread_mutex_unlock(&vm->lifecycleLock);
 
   for (int i = 0; i < started; i++) {
     int joinError = pthread_join(vm->workers[i].os_thread, NULL);
@@ -339,9 +292,9 @@ int vm_run(struct VM *vm) {
     error = atomic_load_explicit(&vm->runError, memory_order_relaxed);
   }
 
-  pthread_mutex_lock(&vm->globalLock);
+  pthread_mutex_lock(&vm->lifecycleLock);
   vm->runState = VM_IDLE;
-  pthread_mutex_unlock(&vm->globalLock);
+  pthread_mutex_unlock(&vm->lifecycleLock);
   if (error != 0) {
     errno = error;
     return -1;
@@ -384,14 +337,14 @@ void vm_destroy(struct VM *vm) {
   vm->freeFdWaiterHead = -1;
 
   struct GreenThread *ready;
-  while ((ready = vm_dequeue_global_locked(vm)) != NULL) {
+  while ((ready = dequeueGlobalRunQueue(&vm->globalQueue)) != NULL) {
     if (ready->vmOwned) {
       gt_destroy(ready);
     }
   }
-  destroyRunQueue(&vm->globalQueue);
+  destroyGlobalRunQueue(&vm->globalQueue);
   pthread_cond_destroy(&vm->workersExited);
-  pthread_mutex_destroy(&vm->globalLock);
+  pthread_mutex_destroy(&vm->lifecycleLock);
   pthread_mutex_destroy(&vm->eventLock);
 }
 

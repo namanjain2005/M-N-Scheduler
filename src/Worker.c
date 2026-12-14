@@ -153,7 +153,7 @@ struct GreenThread* worker_find_runnable_thread(struct Worker* worker){
         worker->globalCheckCountdown = GLOBAL_QUEUE_CHECK_INTERVAL;
     }
 
-    struct GreenThread* gt = checkGlobalFirst ? vm_dequeue_global(vm) : NULL;
+    struct GreenThread* gt = checkGlobalFirst ? dequeueGlobalRunQueue(&vm->globalQueue) : NULL;
     if (gt == NULL) {
         if (worker->preferOldestLocal) {
             worker->preferOldestLocal = false;
@@ -165,7 +165,7 @@ struct GreenThread* worker_find_runnable_thread(struct Worker* worker){
         }
     }
     if (gt == NULL && !checkGlobalFirst) {
-        gt = vm_dequeue_global(vm);
+        gt = dequeueGlobalRunQueue(&vm->globalQueue);
     }
     if (gt == NULL) {
         gt = worker_steal_from_other(worker);
@@ -183,14 +183,14 @@ static bool worker_should_run(struct VM* vm){
     }
 
     // Serialize the final idle check with submissions.
-    pthread_mutex_lock(&vm->globalLock);
+    pthread_mutex_lock(&vm->lifecycleLock);
     bool ready = vm->runState == VM_RUNNING &&
         atomic_load_explicit(&vm->activeThreadCount, memory_order_relaxed) > 0 &&
         atomic_load_explicit(&vm->runError, memory_order_relaxed) == 0;
     if (!ready) {
         vm->runState = VM_STOPPING;
     }
-    pthread_mutex_unlock(&vm->globalLock);
+    pthread_mutex_unlock(&vm->lifecycleLock);
     return ready;
 }
 
@@ -199,9 +199,9 @@ void* worker_main(void* arg){
     struct VM* vm = worker->vm;
     current_worker = worker;
 
-    pthread_mutex_lock(&vm->globalLock);
+    pthread_mutex_lock(&vm->lifecycleLock);
     bool started = vm->runState == VM_RUNNING;
-    pthread_mutex_unlock(&vm->globalLock);
+    pthread_mutex_unlock(&vm->lifecycleLock);
     while (started && worker_should_run(vm)) {
         struct GreenThread* gt = worker_find_runnable_thread(worker);
         if (gt == NULL) {
@@ -220,15 +220,15 @@ void* worker_main(void* arg){
             int expectedQueued = 0;
             if (atomic_compare_exchange_strong(&gt->queued, &expectedQueued, 1) &&
                 worker_enqueue(worker, gt) != 0) {
-                vm_enqueue_global(vm, gt);
+                enqueueGlobalRunQueue(&vm->globalQueue, gt);
             }
         }
     }
 
-    pthread_mutex_lock(&vm->globalLock);
+    pthread_mutex_lock(&vm->lifecycleLock);
     if (--vm->liveWorkers == 0) {
         pthread_cond_signal(&vm->workersExited);
     }
-    pthread_mutex_unlock(&vm->globalLock);
+    pthread_mutex_unlock(&vm->lifecycleLock);
     return NULL;
 }

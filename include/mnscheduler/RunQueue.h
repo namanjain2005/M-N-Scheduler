@@ -25,7 +25,8 @@ struct RunQueue{
 
 int initRunQueue(struct RunQueue* rq, size_t capacity);
 void destroyRunQueue(struct RunQueue* rq);
-// Treat this snapshot as a hint while the owner or thieves are active.
+// Treat these snapshots as hints while the owner or thieves are active.
+size_t runQueueSize(const struct RunQueue* rq);
 int isRunQueueEmpty(struct RunQueue* rq);
 // Only the owner pushes and pops. A full push returns -1.
 int enqueueRunQueue(struct RunQueue* rq, struct GreenThread* gt);

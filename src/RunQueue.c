@@ -1,4 +1,5 @@
 #include "mnscheduler/RunQueue.h"
+#include <errno.h>
 #include <stdlib.h>
 #include <stddef.h>
 
@@ -20,6 +21,7 @@ _Static_assert(sizeof(struct RunQueue) % RUN_QUEUE_CACHE_LINE_SIZE == 0,
 
 int initRunQueue(struct RunQueue* rq, size_t capacity){
     if (rq == NULL) {
+        errno = EINVAL;
         return -1;
     }
     atomic_init(&rq->top.value, 0);
@@ -28,6 +30,7 @@ int initRunQueue(struct RunQueue* rq, size_t capacity){
     rq->buffer = NULL;
     if (capacity == 0 || capacity > SIZE_MAX / 2 ||
         (capacity & (capacity - 1)) != 0) {
+        errno = EINVAL;
         return -1;
     }
 
@@ -177,12 +180,16 @@ struct GreenThread* stealHalfRunQueue(struct RunQueue* victim, struct RunQueue* 
     return (void *)first;
 }
 
-int isRunQueueEmpty(struct RunQueue* rq){
+size_t runQueueSize(const struct RunQueue* rq){
     if (rq == NULL) {
-        return 1;
+        return 0;
     }
     size_t top = atomic_load_explicit(&rq->top.value, memory_order_acquire);
     size_t bottom = atomic_load_explicit(&rq->bottom.value, memory_order_acquire);
     size_t count = bottom - top;
-    return count == 0 || count > SIZE_MAX / 2;
+    return count <= rq->capacity ? count : 0;
+}
+
+int isRunQueueEmpty(struct RunQueue* rq){
+    return runQueueSize(rq) == 0;
 }
