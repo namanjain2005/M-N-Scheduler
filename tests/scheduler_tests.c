@@ -1206,14 +1206,14 @@ static void test_run_queue_supports_chase_lev_push_pop_and_steal(void){
 static void test_global_run_queue_preserves_fifo_and_limits_batch_to_local_space(void){
     struct GlobalRunQueue queue;
     struct RunQueue local;
-    struct GreenThread tasks[6] = {0};
+    struct GreenThread tasks[9] = {0};
 
-    int result = initGlobalRunQueue(&queue);
+    int result = initGlobalRunQueue(&queue, 8);
     CHECK_EQ_INT(result, 0);
     if (result != 0) {
         return;
     }
-    result = initRunQueue(&local, 2);
+    result = initRunQueue(&local, 1);
     CHECK_EQ_INT(result, 0);
     if (result != 0) {
         destroyGlobalRunQueue(&queue);
@@ -1221,24 +1221,26 @@ static void test_global_run_queue_preserves_fifo_and_limits_batch_to_local_space
     }
 
     CHECK(isGlobalRunQueueEmpty(&queue));
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 8; i++) {
         CHECK_EQ_INT(enqueueGlobalRunQueue(&queue, &tasks[i]), 0);
     }
+    CHECK_EQ_INT(enqueueGlobalRunQueue(&queue, &tasks[8]), -1);
+    CHECK_EQ_INT(errno, EAGAIN);
+    CHECK_EQ_INT(queue.count, 8);
     CHECK(dequeueGlobalRunQueue(&queue) == &tasks[0]);
-    CHECK(tasks[0].globalQueueNext == NULL);
-    CHECK_EQ_INT(enqueueGlobalRunQueue(&queue, &tasks[5]), 0);
-    CHECK_EQ_INT(queue.count, 5);
+    // Reuse the slot at the beginning of the fixed ring.
+    CHECK_EQ_INT(enqueueGlobalRunQueue(&queue, &tasks[8]), 0);
     CHECK(stealHalfGlobalRunQueue(&queue, &local) == &tasks[1]);
-    CHECK(!isGlobalRunQueueEmpty(&queue));
-    CHECK_EQ_INT(queue.count, 2);
+    CHECK_EQ_INT(queue.count, 6);
     // A full destination still allows the first entry to be returned.
-    CHECK(stealHalfGlobalRunQueue(&queue, &local) == &tasks[4]);
-    CHECK(dequeueRunQueue(&local) == &tasks[3]);
+    CHECK(stealHalfGlobalRunQueue(&queue, &local) == &tasks[3]);
     CHECK(dequeueRunQueue(&local) == &tasks[2]);
-    CHECK(stealGlobalRunQueue(&queue) == &tasks[5]);
+    for (int i = 4; i < ARRAY_LEN(tasks); i++) {
+        CHECK(stealGlobalRunQueue(&queue) == &tasks[i]);
+    }
     CHECK(isGlobalRunQueueEmpty(&queue));
     CHECK_EQ_INT(queue.count, 0);
-    CHECK(queue.head == NULL && queue.tail == NULL);
+    CHECK_EQ_INT(atomic_load(&queue.reserved), 0);
     CHECK(stealHalfGlobalRunQueue(&queue, &local) == NULL);
     CHECK(dequeueGlobalRunQueue(&queue) == NULL);
 

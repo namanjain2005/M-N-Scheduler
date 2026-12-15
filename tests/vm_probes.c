@@ -146,6 +146,28 @@ static void checkStaleAndDuplicateEvents(void){
     close(newPipe[1]);
 }
 
+static void checkFixedGlobalQueueAdmission(void){
+    struct VM vm;
+    int executed = 0;
+    REQUIRE(vm_init(&vm, 1) == 0);
+    // Use a small shared ring to exhaust the VM's task capacity.
+    destroyGlobalRunQueue(&vm.globalQueue);
+    REQUIRE(initGlobalRunQueue(&vm.globalQueue, 2) == 0);
+
+    REQUIRE(vm_spawn(&vm, countRun, &executed) > 0);
+    REQUIRE(vm_spawn(&vm, countRun, &executed) > 0);
+    REQUIRE(isGlobalRunQueueEmpty(&vm.globalQueue));
+    REQUIRE(vm_spawn(&vm, countRun, &executed) == -1 && errno == EAGAIN);
+    REQUIRE(atomic_load(&vm.activeThreadCount) == 2);
+    REQUIRE(atomic_load(&vm.globalQueue.reserved) == 2);
+
+    REQUIRE(vm_run(&vm) == 0 && executed == 2);
+    REQUIRE(atomic_load(&vm.globalQueue.reserved) == 0);
+    REQUIRE(vm_spawn(&vm, countRun, &executed) > 0);
+    REQUIRE(vm_run(&vm) == 0 && executed == 3);
+    vm_destroy(&vm);
+}
+
 static void checkParkRollback(void){
     struct VM vm;
     int fds[2];
@@ -172,6 +194,7 @@ static void checkParkRollback(void){
         REQUIRE(task->state == RUNNING && task->waiterIndex == -1);
         REQUIRE(vm.freeFdWaiterHead == firstFree && vm.fdToWaiter[fds[0]] == -1);
         REQUIRE(vm.readableWaiterCount == 0 && atomic_load(&vm.eventWaiterCount) == 0);
+        REQUIRE(atomic_load(&vm.globalQueue.reserved) == 0);
         REQUIRE(isGlobalRunQueueEmpty(&vm.globalQueue));
     }
     int closedFd = dup(fds[0]);
@@ -181,6 +204,7 @@ static void checkParkRollback(void){
     REQUIRE(closedFd >= vm.fdToWaiterSize || vm.fdToWaiter[closedFd] == -1);
     REQUIRE(task->state == RUNNING && task->waiterIndex == -1);
     REQUIRE(vm.readableWaiterCount == 0 && atomic_load(&vm.eventWaiterCount) == 0);
+    REQUIRE(atomic_load(&vm.globalQueue.reserved) == 0);
     vm_destroy(&vm);
     gt_destroy(task);
     close(fds[0]);
@@ -212,9 +236,10 @@ static void checkPublicationAfterIdleSnapshot(void){
 
 int main(void){
     checkStartupAndShutdown();
+    checkFixedGlobalQueueAdmission();
     checkStaleAndDuplicateEvents();
     checkParkRollback();
     checkPublicationAfterIdleSnapshot();
-    puts("PASS 4 VM probes");
+    puts("PASS 5 VM probes");
     return 0;
 }

@@ -47,11 +47,13 @@ The scheduler also checks for descriptors closed or replaced through raw
 system calls. Coordinate close with other users of the fd number if it can be
 reused before they finish.
 
-`vm_spawn()` accepts work before a run and while the VM is active. A submission
-that races with shutdown returns `-1` with `errno == ESHUTDOWN` once the VM
-stops accepting work for that run. After `vm_run()` returns, submissions can
-prepare the next run. Call `vm_destroy()` once the run and submissions have
-finished.
+`vm_spawn()` accepts work before a run and while the VM is active. Each
+admitted task reserves one of the VM's 16,384 global ready slots until it
+finishes. Spawn returns `EAGAIN` if that budget or the target local deque
+is full. A submission that races with shutdown gets `ESHUTDOWN` once the
+VM stops accepting work for that run. After `vm_run()` returns, submissions
+can prepare the next run. Call `vm_destroy()` once the run and submissions
+have finished.
 
 Run `make test` on Linux for the scheduler tests and the deterministic deque
 and VM probes. The [scheduler correctness arguments](docs/scheduler-correctness.md)

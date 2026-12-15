@@ -7,6 +7,7 @@
 
 #include "mnscheduler/VM.h"
 
+#include <assert.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
@@ -139,21 +140,49 @@ static void releaseFdWaiterLocked(struct VM *vm, int index) {
   vm->freeFdWaiterHead = index;
 }
 
-static bool enqueueReadyThread(struct VM *vm, struct GreenThread *gt) {
+int vm_reserve_park_slot(struct VM *vm, struct GreenThread *gt) {
+  if (!gt->vmOwned && !gt->parkSlotReserved) {
+    if (reserveGlobalRunQueueSlot(&vm->globalQueue) != 0) {
+      return -1;
+    }
+    gt->parkSlotReserved = true;
+  }
+  return 0;
+}
+
+static void releaseParkSlot(struct VM *vm, struct GreenThread *gt) {
+  if (gt->parkSlotReserved) {
+    gt->parkSlotReserved = false;
+    releaseGlobalRunQueueSlot(&vm->globalQueue);
+  }
+}
+
+static bool enqueueReadyThread(struct VM *vm, struct GreenThread *gt, bool releaseOnClaim) {
   int expectedQueued = 0;
   if (!atomic_compare_exchange_strong(&gt->queued, &expectedQueued, 1)) {
     return false;
   }
   gt_mark_ready(gt);
-  enqueueGlobalRunQueue(&vm->globalQueue, gt);
+  enqueueReservedGlobalRunQueue(&vm->globalQueue, gt, releaseOnClaim);
   return true;
 }
 
 static bool completePark(struct VM *vm, struct GreenThread *gt) {
   // The scheduler arrives after saving the context, and the event handler
   // arrives after consuming readiness. Only the second arrival can enqueue.
-  return atomic_exchange_explicit(&gt->parkHandoff, true, memory_order_acq_rel) &&
-         enqueueReadyThread(vm, gt);
+  if (!atomic_exchange_explicit(&gt->parkHandoff, true, memory_order_acq_rel)) {
+    return false;
+  }
+  bool releaseOnClaim = !gt->vmOwned;
+  assert(!releaseOnClaim || gt->parkSlotReserved);
+  gt->parkSlotReserved = false;
+  if (enqueueReadyThread(vm, gt, releaseOnClaim)) {
+    return true;
+  }
+  if (releaseOnClaim) {
+    releaseGlobalRunQueueSlot(&vm->globalQueue);
+  }
+  return false;
 }
 
 void vm_complete_park(struct VM *vm, struct GreenThread *gt) {
@@ -167,8 +196,19 @@ int vm_enqueue_ready_thread(struct VM *vm, struct GreenThread *gt) {
     return -1;
   }
 
-  if (enqueueReadyThread(vm, gt)) {
+  bool releaseOnClaim = !gt->vmOwned;
+  if (releaseOnClaim) {
+    if (atomic_load_explicit(&gt->queued, memory_order_relaxed) != 0) {
+      return 0;
+    }
+    if (reserveGlobalRunQueueSlot(&vm->globalQueue) != 0) {
+      return -1;
+    }
+  }
+  if (enqueueReadyThread(vm, gt, releaseOnClaim)) {
     vm_notify_work(vm, false);
+  } else if (releaseOnClaim) {
+    releaseGlobalRunQueueSlot(&vm->globalQueue);
   }
   return 0;
 }
@@ -217,7 +257,7 @@ int vm_init(struct VM *vm, int workerCount) {
     goto close_wake;
   }
 
-  if (initGlobalRunQueue(&vm->globalQueue) != 0) {
+  if (initGlobalRunQueue(&vm->globalQueue, GLOBAL_RUN_QUEUE_CAPACITY) != 0) {
     error = errno;
     goto close_wake;
   }
@@ -284,12 +324,16 @@ close_epoll:
 }
 
 static int vm_admit_local(struct VM *vm, struct Worker *worker, struct GreenThread *gt) {
+  if (reserveGlobalRunQueueSlot(&vm->globalQueue) != 0) {
+    return errno;
+  }
   // A thief can run and retire the task as soon as enqueue publishes the tail.
   atomic_fetch_add_explicit(&vm->activeThreadCount, 1, memory_order_relaxed);
   if (worker_enqueue(worker, gt) == 0) {
     return 0;
   }
   atomic_fetch_sub_explicit(&vm->activeThreadCount, 1, memory_order_relaxed);
+  releaseGlobalRunQueueSlot(&vm->globalQueue);
   return EAGAIN;
 }
 
@@ -330,10 +374,12 @@ int vm_spawn(struct VM *vm, GreenThreadFn fn, void *arg) {
         target = &vm->workers[next % vm->workerCount];
       }
       error = vm_admit_local(vm, target, gt);
-    } else {
+    } else if (reserveGlobalRunQueueSlot(&vm->globalQueue) == 0) {
       atomic_fetch_add_explicit(&vm->activeThreadCount, 1, memory_order_relaxed);
-      enqueueGlobalRunQueue(&vm->globalQueue, gt);
+      enqueueReservedGlobalRunQueue(&vm->globalQueue, gt, false);
       vm_notify_work(vm, false);
+    } else {
+      error = errno;
     }
     pthread_mutex_unlock(&vm->lifecycleLock);
   }
@@ -418,6 +464,7 @@ void vm_destroy(struct VM *vm) {
       gt_destroy(waiter->thread);
     } else {
       waiter->thread->waiterIndex = -1;
+      waiter->thread->parkSlotReserved = false;
     }
   }
 
@@ -464,6 +511,12 @@ static int registerFdWaiterLocked(struct VM *vm, struct GreenThread *gt, int fd,
     return -1;
   }
 
+  bool newSlot = !gt->vmOwned && !gt->parkSlotReserved;
+  if (newSlot && vm_reserve_park_slot(vm, gt) != 0) {
+    releaseFdWaiterLocked(vm, index);
+    return -1;
+  }
+
   struct FdWaiter *waiter = &vm->fdWaiters[index];
   waiter->fd = fd;
   waiter->events = EPOLLIN | EPOLLONESHOT;
@@ -472,6 +525,9 @@ static int registerFdWaiterLocked(struct VM *vm, struct GreenThread *gt, int fd,
   struct epoll_event event = fdWaiterEvent(waiter, index);
   if (epoll_ctl(vm->epollFd, EPOLL_CTL_ADD, fd, &event) != 0) {
     releaseFdWaiterLocked(vm, index);
+    if (newSlot) {
+      releaseParkSlot(vm, gt);
+    }
     return -1;
   }
 
@@ -620,6 +676,7 @@ void vm_abort_park(struct VM *vm, struct GreenThread *gt) {
   // Readiness may have arrived, but this context was never saved.
   atomic_store_explicit(&gt->parkHandoff, true, memory_order_relaxed);
   gt->state = RUNNING;
+  releaseParkSlot(vm, gt);
   pthread_mutex_unlock(&vm->eventLock);
 }
 

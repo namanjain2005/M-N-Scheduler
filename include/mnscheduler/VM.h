@@ -67,6 +67,8 @@ void vm_destroy(struct VM* vm);
 // Register an inactive context or call from its gt_yield_and_wait registrar.
 int vm_register_sleep(struct VM* vm, struct GreenThread* gt, int milliseconds);
 int vm_register_readable(struct VM* vm, struct GreenThread* gt, int fd);
+// Standalone contexts reserve a slot before starting the park handoff.
+int vm_reserve_park_slot(struct VM* vm, struct GreenThread* gt);
 void vm_abort_park(struct VM* vm, struct GreenThread* gt);
 int vm_close_fd(struct VM* vm, int fd);
 int vm_enqueue_ready_thread(struct VM* vm, struct GreenThread* gt);

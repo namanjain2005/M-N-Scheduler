@@ -219,6 +219,9 @@ void* worker_main(void* arg){
         enum GreenThreadState state = worker_resume(worker, gt);
 
         if (state == DONE) {
+            if (gt->vmOwned) {
+                releaseGlobalRunQueueSlot(&vm->globalQueue);
+            }
             atomic_fetch_sub_explicit(&vm->activeThreadCount, 1, memory_order_relaxed);
             gt_destroy(gt);
         } else if (state == READY) {
@@ -227,7 +230,7 @@ void* worker_main(void* arg){
             int expectedQueued = 0;
             if (atomic_compare_exchange_strong(&gt->queued, &expectedQueued, 1) &&
                 worker_enqueue(worker, gt) != 0) {
-                enqueueGlobalRunQueue(&vm->globalQueue, gt);
+                enqueueReservedGlobalRunQueue(&vm->globalQueue, gt, false);
                 vm_notify_work(vm, false);
             }
         }
