@@ -164,24 +164,36 @@ both endpoints null. The last task's link is null.
 to zero. Under the queue mutex, insertion clears the incoming task's link,
 joins it to the old tail or installs it as the head, updates the tail, and
 increments the count. The publisher owns the incoming task exclusively by
-§4, so linking it cannot create a cycle. Insertion needs only the link
-already stored in the task. A claim removes the head, clears its link,
-decrements the count, and resets the tail when the remaining list is
-empty. Both updates have a single order under the mutex. A shared batch
-repeats head removal under the lock, returning the first and pushing the
-extras locally. With initial count `n > 0`, it takes at most
-`1 + floor((n - 1) / 2)` entries. Its extra claims are capped by the
-destination's free space, which peers can only increase during the
-transfer. FIFO describes claim order. Different workers or a destination
-LIFO can change execution order.
-[Shared queue operations](../src/GlobalRunQueue.c#L39)
+§4, so linking it cannot create a cycle. Each insertion uses the link
+stored in the task and takes constant time with zero allocations at any
+queue length. A claim removes the head, clears its link, decrements the
+count, and resets the tail when the remaining list is empty.
 
-**Checks.** The [shared FIFO test](../tests/scheduler_tests.c#L1206)
-appends a younger task after a removal, checks order across a half-batch
-and a full local destination, then reuses the empty FIFO. The
-[queued wake and yield test](../tests/scheduler_tests.c#L530) builds a
-shared backlog while the local ring is under pressure and counts the
-woken and yielded tasks that eventually run.
+The same mutex protects the head, tail, count, and links of queued tasks.
+The empty check reads the head under the lock. The enqueue unlock
+synchronizes with a later claimant's lock acquisition, making the
+publisher's preceding task writes visible before dispatch.
+[Shared queue operations](../src/GlobalRunQueue.c#L29)
+
+A shared batch repeats head removal under the lock, returning the first
+entry and pushing the extras locally. With initial count `n > 0`, it
+takes at most `1 + floor((n - 1) / 2)` entries. Its extra claims are
+capped by the destination's free space, which peers can only increase
+during the transfer. Worker searches claim one shared task at a time
+and take batches from peer deques. FIFO describes claim order. Different
+workers or a destination LIFO can change execution order.
+[Shared batch transfer](../src/GlobalRunQueue.c#L87) ·
+[Worker queue search](../src/Worker.c#L125)
+
+**Checks.** The FIFO test checks link clearing on removal, appends another
+task, verifies claim order and counts across a capacity-limited batch,
+and reuses the drained FIFO. The wake and yield test fills the local deque
+and checks that both wakeups and yielded tasks run. The external
+admission test queues `MAX_QUEUE_SIZE + 1` tasks while the sole worker is
+occupied and checks that every task runs.
+[FIFO test](../tests/scheduler_tests.c#L1206) ·
+[Wake and yield test](../tests/scheduler_tests.c#L530) ·
+[External admission test](../tests/scheduler_tests.c#L727)
 
 ## 6. Each registered event has one live waiter identity
 
