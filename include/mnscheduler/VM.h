@@ -11,6 +11,7 @@
 #define MAX_WORKERS 4
 #endif
 #define MAX_EVENT_WAITERS 256
+#define MNSCHEDULER_VM_MANAGED_FDS 1
 
 struct VM;
 
@@ -24,6 +25,12 @@ struct FdWaiter {
     struct GreenThread* thread;
 };
 
+struct FdWatch {
+    int waiterIndex;
+    bool managed;
+    bool disabled;
+};
+
 enum VMRunState { VM_IDLE, VM_STARTING, VM_RUNNING, VM_STOPPING };
 
 struct VM {
@@ -31,8 +38,8 @@ struct VM {
     int epollFd;
     int wakeFd;
     int freeFdWaiterHead;
-    int* fdToWaiter;
-    int fdToWaiterSize;
+    struct FdWatch* fdWatches;
+    int fdWatchCapacity;
     struct Worker workers[MAX_WORKERS];
     struct GlobalRunQueue globalQueue;
     pthread_mutex_t eventLock;
@@ -53,6 +60,7 @@ struct VM {
     struct FdWaiter* fdWaiters;
     int fdWaiterCapacity;
     int readableWaiterCount; // Protected by eventLock.
+    int unmanagedWaiterCount; // Readable waits that need raw-close detection.
     uint64_t nextFdValidationNs;
     atomic_int eventWaiterCount;
     atomic_int nextThreadId;
@@ -70,6 +78,9 @@ int vm_register_readable(struct VM* vm, struct GreenThread* gt, int fd);
 // Standalone contexts reserve a slot before starting the park handoff.
 int vm_reserve_park_slot(struct VM* vm, struct GreenThread* gt);
 void vm_abort_park(struct VM* vm, struct GreenThread* gt);
+// Opt in before waiting. Until VM destruction, close through vm_close_fd/gt_close.
+// The caller owns the fd and must coordinate its use and replacement.
+int vm_manage_fd(struct VM* vm, int fd);
 int vm_close_fd(struct VM* vm, int fd);
 int vm_enqueue_ready_thread(struct VM* vm, struct GreenThread* gt);
 void vm_complete_park(struct VM* vm, struct GreenThread* gt);

@@ -139,8 +139,8 @@ static void test_vm_init_sets_up_fd_waiter_free_list(void){
 
     CHECK_EQ_INT(vm_init(&vm, 1), 0);
     CHECK(vm.epollFd >= 0);
-    CHECK_EQ_INT(vm.fdToWaiterSize, 0);
-    CHECK(vm.fdToWaiter == NULL);
+    CHECK_EQ_INT(vm.fdWatchCapacity, 0);
+    CHECK(vm.fdWatches == NULL);
     CHECK_EQ_INT(countFreeFdWaiters(&vm), MAX_EVENT_WAITERS);
     CHECK_EQ_INT(activeFdWaiterCount(&vm), 0);
     vm_destroy(&vm);
@@ -161,8 +161,8 @@ static void test_register_readable_rejects_duplicate_and_wakes_once(void){
     CHECK(duplicate != NULL);
 
     CHECK_EQ_INT(vm_register_readable(&vm, waiter, fds[0]), 0);
-    CHECK(fds[0] < vm.fdToWaiterSize);
-    CHECK(vm.fdToWaiter[fds[0]] >= 0);
+    CHECK(fds[0] < vm.fdWatchCapacity);
+    CHECK(vm.fdWatches[fds[0]].waiterIndex >= 0);
     CHECK_EQ_INT(activeFdWaiterCount(&vm), 1);
     CHECK_EQ_INT(countFreeFdWaiters(&vm), MAX_EVENT_WAITERS - 1);
 
@@ -177,7 +177,7 @@ static void test_register_readable_rejects_duplicate_and_wakes_once(void){
     ready = worker_find_runnable_thread(&vm.workers[0]);
     CHECK(ready == waiter);
     CHECK_EQ_INT(waiter->state, READY);
-    CHECK_EQ_INT(vm.fdToWaiter[fds[0]], -1);
+    CHECK_EQ_INT(vm.fdWatches[fds[0]].waiterIndex, -1);
     CHECK_EQ_INT(activeFdWaiterCount(&vm), 0);
     CHECK_EQ_INT(countFreeFdWaiters(&vm), MAX_EVENT_WAITERS);
 
@@ -258,9 +258,9 @@ static void test_fd_waiter_table_grows_for_large_fd(void){
     waiter = gt_create(3, noopThread, NULL);
     CHECK(waiter != NULL);
     CHECK_EQ_INT(vm_register_readable(&vm, waiter, highFd), 0);
-    CHECK(highFd < vm.fdToWaiterSize);
-    CHECK(vm.fdToWaiter[highFd] >= 0);
-    CHECK(vm.fdWaiters[vm.fdToWaiter[highFd]].fd == highFd);
+    CHECK(highFd < vm.fdWatchCapacity);
+    CHECK(vm.fdWatches[highFd].waiterIndex >= 0);
+    CHECK(vm.fdWaiters[vm.fdWatches[highFd].waiterIndex].fd == highFd);
 
     vm_destroy(&vm);
     gt_destroy(waiter);

@@ -215,34 +215,45 @@ rejected registration releases its reservation.
 
 ## 6. Each registered event has one live waiter identity
 
-**Invariant.** At `eventLock` boundaries, every slot is on the free list
-or is active. An active record links one FD and one task back to its slot.
-`eventWaiterCount` counts active records and `readableWaiterCount`
-counts their caller-owned FDs. An event can detach only the active slot
-whose generation it carries.
+**Invariant.** At `eventLock` boundaries, every waiter slot is on the free
+list or links one FD and one task back to its slot. An event can detach only
+the active slot whose generation it carries. A disabled watch belongs to a
+managed FD and has no waiter slot or task reference. `eventWaiterCount`
+counts active records, `readableWaiterCount` counts active caller-owned FDs,
+and `unmanagedWaiterCount` counts those that need raw-close detection.
 
 **Preservation.** Initialization adds every slot to the free list. Growth
 adds initialized free slots and preserves active indices. Registration takes
-one free slot and increments its generation. A failed epoll ADD returns
-the slot without changing the mappings or counts. Success sets the active
-record and both reverse links, then increments the applicable counts.
-Detachment clears the links, records the result, returns the slot, and
-reduces the counts. An owned timer FD is closed on detachment. The event
-loop checks the index, active bit, and generation under the same lock.
-A duplicate fails the active check, and a delivery carried across slot
-reuse fails the generation check. A raw close or replacement can be
-detected by a missing epoll registration because Linux keys it by FD
-number and open file description. Managed close detaches before closing.
-[Registration and detachment](../src/VM.c#L497) ·
-[Event consumption](../src/VM.c#L738) · [Linux epoll identity](https://man7.org/linux/man-pages/man7/epoll.7.html)
+one free slot, increments its generation, and installs the new token using
+ADD or MOD. Failed installs return the slot without changing the links or
+counts. On delivery the event loop checks the index, active bit, and
+generation under the same lock. Detachment clears the links, returns the
+slot, and reduces the counts. A duplicate fails the active check, and a
+delivery carried across slot reuse fails the generation check.
+
+A managed FD opts in before its first wait. Epoll disables a one-shot
+registration when it delivers an event, and raw-close validation skips
+managed FDs. The VM can therefore release the waiter and keep the disabled
+registration after a normal event. The next waiter rearms it with MOD and
+its new token. Aborting an armed wait removes the registration. Closing
+through the VM removes a managed registration before closing the FD, even
+when there is no active waiter. An owned timer FD is closed on detachment.
+Unmanaged waits use ADD and DEL, and raw-close validation can detect a
+missing registration because Linux keys it by FD number and open file
+description.
+[Registration and detachment](../src/VM.c#L511) ·
+[Linux epoll identity](https://man7.org/linux/man-pages/man7/epoll.7.html)
 
 **Checks.** The [capacity and reuse test](../tests/scheduler_tests.c#L272)
 fills the table and checks that one completed wait frees a slot for a new
 registration. The [stale and duplicate event probe](../tests/vm_probes.c#L107)
 replays a captured kernel event after slot reuse, then delivers two copies
 of the new event. Only the current registration produces a successful
-wake. The [rollback probe](../tests/vm_probes.c#L171) also checks the
-free-list and map after a rejected epoll ADD.
+wake. The managed-watch probe checks rearm with unread data, recovery from a
+failed MOD, stale deliveries, and close with a duplicate descriptor still
+open. The rollback probe also checks the free list and map after a rejected
+epoll ADD.
+[Managed-watch probe](../tests/vm_probes.c#L193)
 
 ## 7. A park resumes only after context save and event completion
 
@@ -415,11 +426,11 @@ Otherwise it clears the role and signals peers for remaining work or
 pending I/O. A departing condition waiter can relay the poller handoff
 if it finds work to dispatch. Shutdown broadcasts to condition waiters
 and interrupts the poller. Nonblocking epoll scans can overlap the
-blocking poller, with §6 providing delivery uniqueness. A first readable
+blocking poller, with §6 providing delivery uniqueness. A first unmanaged readable
 registration interrupts an indefinite poll so it can adopt the raw-FD
 validation timeout.
 [Notification accounting](../src/VM.c#L25) ·
-[Poller election and handoff](../src/VM.c#L810)
+[Poller election and handoff](../src/VM.c#L873)
 
 **Checks.** The [idle thief test](../tests/scheduler_tests.c#L837) keeps
 a parent running and checks that a blocked peer wakes and steals its child

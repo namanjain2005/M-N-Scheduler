@@ -9,6 +9,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -68,11 +69,11 @@ void vm_notify_work(struct VM *vm, bool all) {
 }
 
 static int ensureFdTableCapacity(struct VM *vm, int fd) {
-  if (fd < vm->fdToWaiterSize) {
+  if (fd < vm->fdWatchCapacity) {
     return 0;
   }
 
-  int oldSize = vm->fdToWaiterSize;
+  int oldSize = vm->fdWatchCapacity;
   int newSize = oldSize > 0 ? oldSize : 64;
   while (fd >= newSize) {
     if (newSize > INT_MAX / 2) {
@@ -82,19 +83,24 @@ static int ensureFdTableCapacity(struct VM *vm, int fd) {
     newSize *= 2;
   }
 
-  int *resized = realloc(vm->fdToWaiter, sizeof(int) * (size_t)newSize);
+  struct FdWatch *resized = reallocarray(vm->fdWatches, (size_t)newSize,
+                                        sizeof(*resized));
   if (resized == NULL) {
     errno = ENOMEM;
     return -1;
   }
 
   for (int i = oldSize; i < newSize; i++) {
-    resized[i] = -1;
+    resized[i] = (struct FdWatch){.waiterIndex = -1};
   }
 
-  vm->fdToWaiter = resized;
-  vm->fdToWaiterSize = newSize;
+  vm->fdWatches = resized;
+  vm->fdWatchCapacity = newSize;
   return 0;
+}
+
+static struct FdWatch *findFdWatchLocked(struct VM *vm, int fd) {
+  return fd < vm->fdWatchCapacity ? &vm->fdWatches[fd] : NULL;
 }
 
 static int growFdWaiters(struct VM *vm) {
@@ -221,11 +227,12 @@ int vm_init(struct VM *vm, int workerCount) {
 
   vm->workerCount = workerCount;
   vm->freeFdWaiterHead = -1;
-  vm->fdToWaiter = NULL;
-  vm->fdToWaiterSize = 0;
+  vm->fdWatches = NULL;
+  vm->fdWatchCapacity = 0;
   vm->fdWaiters = NULL;
   vm->fdWaiterCapacity = 0;
   vm->readableWaiterCount = 0;
+  vm->unmanagedWaiterCount = 0;
   vm->nextFdValidationNs = 0;
   vm->workGeneration = 0;
   vm->parkedWorkers = 0;
@@ -472,9 +479,9 @@ void vm_destroy(struct VM *vm) {
   vm->wakeFd = -1;
   close(vm->epollFd);
   vm->epollFd = -1;
-  free(vm->fdToWaiter);
-  vm->fdToWaiter = NULL;
-  vm->fdToWaiterSize = 0;
+  free(vm->fdWatches);
+  vm->fdWatches = NULL;
+  vm->fdWatchCapacity = 0;
   free(vm->fdWaiters);
   vm->fdWaiters = NULL;
   vm->fdWaiterCapacity = 0;
@@ -518,12 +525,14 @@ static int registerFdWaiterLocked(struct VM *vm, struct GreenThread *gt, int fd,
   }
 
   struct FdWaiter *waiter = &vm->fdWaiters[index];
+  struct FdWatch *watch = &vm->fdWatches[fd];
   waiter->fd = fd;
   waiter->events = EPOLLIN | EPOLLONESHOT;
   waiter->ownsFd = ownsFd;
   waiter->generation++;
   struct epoll_event event = fdWaiterEvent(waiter, index);
-  if (epoll_ctl(vm->epollFd, EPOLL_CTL_ADD, fd, &event) != 0) {
+  int operation = watch->disabled ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
+  if (epoll_ctl(vm->epollFd, operation, fd, &event) != 0) {
     releaseFdWaiterLocked(vm, index);
     if (newSlot) {
       releaseParkSlot(vm, gt);
@@ -533,20 +542,24 @@ static int registerFdWaiterLocked(struct VM *vm, struct GreenThread *gt, int fd,
 
   waiter->active = 1;
   waiter->thread = gt;
-  vm->fdToWaiter[fd] = index;
+  watch->disabled = false;
+  watch->waiterIndex = index;
   gt->waiterIndex = index;
   gt->waitError = 0;
   gt->state = WAITING;
+  bool firstUnmanaged = false;
   if (!ownsFd) {
     vm->readableWaiterCount++;
+    if (!watch->managed) {
+      firstUnmanaged = vm->unmanagedWaiterCount++ == 0;
+    }
   }
   int previous = atomic_fetch_add_explicit(&vm->eventWaiterCount, 1, memory_order_release);
-  bool firstReadable = !ownsFd && vm->readableWaiterCount == 1;
-  if (previous == 0 || firstReadable) {
+  if (previous == 0 || firstUnmanaged) {
     pthread_mutex_lock(&vm->idleLock);
     if (!atomic_load_explicit(&vm->blockingPoller, memory_order_relaxed)) {
       signalParkedWorkersLocked(vm, 1);
-    } else if (firstReadable) {
+    } else if (firstUnmanaged) {
       // A poller waiting indefinitely must start checking for raw closes.
       wakeBlockingPollerLocked(vm, false);
     }
@@ -559,13 +572,17 @@ static bool fdRegistrationGone(int error) {
   return error == EBADF || error == ENOENT || error == EPERM;
 }
 
+enum FdDetachMode { FD_REMOVE, FD_ALREADY_GONE, FD_KEEP_DISABLED };
+
 static struct GreenThread *detachFdWaiterLocked(struct VM *vm, int index,
-                                                bool removeFromEpoll, int error) {
+                                               enum FdDetachMode mode, int error) {
   struct FdWaiter *waiter = &vm->fdWaiters[index];
   struct GreenThread *gt = waiter->thread;
   int fd = waiter->fd;
+  struct FdWatch *watch = &vm->fdWatches[fd];
+  assert(watch->waiterIndex == index);
 
-  if (removeFromEpoll && epoll_ctl(vm->epollFd, EPOLL_CTL_DEL, fd, NULL) != 0 &&
+  if (mode == FD_REMOVE && epoll_ctl(vm->epollFd, EPOLL_CTL_DEL, fd, NULL) != 0 &&
       error == 0 && !waiter->ownsFd) {
     error = fdRegistrationGone(errno) ? EBADF : errno;
   }
@@ -573,10 +590,12 @@ static struct GreenThread *detachFdWaiterLocked(struct VM *vm, int index,
     close(fd);
   } else {
     vm->readableWaiterCount--;
+    if (!watch->managed) {
+      vm->unmanagedWaiterCount--;
+    }
   }
-  if (vm->fdToWaiter[fd] == index) {
-    vm->fdToWaiter[fd] = -1;
-  }
+  watch->waiterIndex = -1;
+  watch->disabled = mode == FD_KEEP_DISABLED;
 
   gt->waiterIndex = -1;
   gt->waitError = error;
@@ -595,7 +614,7 @@ static bool validateReadableWaiterLocked(struct VM *vm, int index) {
 
   // MOD uses both the fd number and its current open file description.
   // A reused fd can have the same number but no matching registration.
-  struct GreenThread *gt = detachFdWaiterLocked(vm, index, false, EBADF);
+  struct GreenThread *gt = detachFdWaiterLocked(vm, index, FD_ALREADY_GONE, EBADF);
   vm_complete_park(vm, gt);
   return false;
 }
@@ -628,10 +647,14 @@ int vm_register_sleep(struct VM *vm, struct GreenThread *gt, int milliseconds) {
 
   pthread_mutex_lock(&vm->eventLock);
   // timerfd_create can reuse a number that a caller raw-closed while waiting.
-  int previous = timerFd < vm->fdToWaiterSize ? vm->fdToWaiter[timerFd] : -1;
-  if (previous != -1 && !vm->fdWaiters[previous].ownsFd) {
-    struct GreenThread *stale = detachFdWaiterLocked(vm, previous, false, EBADF);
-    vm_complete_park(vm, stale);
+  struct FdWatch *watch = findFdWatchLocked(vm, timerFd);
+  if (watch != NULL) {
+    int previous = watch->waiterIndex;
+    if (previous != -1 && !vm->fdWaiters[previous].ownsFd) {
+      struct GreenThread *stale = detachFdWaiterLocked(vm, previous, FD_ALREADY_GONE, EBADF);
+      vm_complete_park(vm, stale);
+    }
+    *watch = (struct FdWatch){.waiterIndex = -1};
   }
   int result = registerFdWaiterLocked(vm, gt, timerFd, true);
   int error = errno;
@@ -654,10 +677,12 @@ int vm_register_readable(struct VM *vm, struct GreenThread *gt, int fd) {
   }
 
   pthread_mutex_lock(&vm->eventLock);
-  int previous = fd < vm->fdToWaiterSize ? vm->fdToWaiter[fd] : -1;
+  struct FdWatch *watch = findFdWatchLocked(vm, fd);
+  int previous = watch == NULL ? -1 : watch->waiterIndex;
   int result = -1;
   if (previous != -1 &&
-      (vm->fdWaiters[previous].ownsFd || validateReadableWaiterLocked(vm, previous))) {
+      (watch->managed || vm->fdWaiters[previous].ownsFd ||
+       validateReadableWaiterLocked(vm, previous))) {
     errno = EBUSY;
   } else if (vm->readableWaiterCount >= MAX_EVENT_WAITERS) {
     errno = ENOSPC;
@@ -671,13 +696,38 @@ int vm_register_readable(struct VM *vm, struct GreenThread *gt, int fd) {
 void vm_abort_park(struct VM *vm, struct GreenThread *gt) {
   pthread_mutex_lock(&vm->eventLock);
   if (gt->waiterIndex != -1) {
-    detachFdWaiterLocked(vm, gt->waiterIndex, true, 0);
+    detachFdWaiterLocked(vm, gt->waiterIndex, FD_REMOVE, 0);
   }
   // Readiness may have arrived, but this context was never saved.
   atomic_store_explicit(&gt->parkHandoff, true, memory_order_relaxed);
   gt->state = RUNNING;
   releaseParkSlot(vm, gt);
   pthread_mutex_unlock(&vm->eventLock);
+}
+
+int vm_manage_fd(struct VM *vm, int fd) {
+  if (fd < 0) {
+    errno = EBADF;
+    return -1;
+  }
+  if (vm == NULL) {
+    errno = EINVAL;
+    return -1;
+  }
+
+  pthread_mutex_lock(&vm->eventLock);
+  int result = -1;
+  if (fcntl(fd, F_GETFD) != -1 && ensureFdTableCapacity(vm, fd) == 0) {
+    struct FdWatch *watch = &vm->fdWatches[fd];
+    if (watch->waiterIndex != -1 && !watch->managed) {
+      errno = EBUSY;
+    } else {
+      watch->managed = true;
+      result = 0;
+    }
+  }
+  pthread_mutex_unlock(&vm->eventLock);
+  return result;
 }
 
 int vm_close_fd(struct VM *vm, int fd) {
@@ -691,7 +741,8 @@ int vm_close_fd(struct VM *vm, int fd) {
   }
 
   pthread_mutex_lock(&vm->eventLock);
-  int index = fd < vm->fdToWaiterSize ? vm->fdToWaiter[fd] : -1;
+  struct FdWatch *watch = findFdWatchLocked(vm, fd);
+  int index = watch == NULL ? -1 : watch->waiterIndex;
   struct GreenThread *gt = NULL;
   if (index != -1) {
     if (vm->fdWaiters[index].ownsFd) {
@@ -699,7 +750,12 @@ int vm_close_fd(struct VM *vm, int fd) {
       errno = EBADF;
       return -1;
     }
-    gt = detachFdWaiterLocked(vm, index, true, EBADF);
+    gt = detachFdWaiterLocked(vm, index, FD_REMOVE, EBADF);
+  } else if (watch != NULL && watch->disabled) {
+    epoll_ctl(vm->epollFd, EPOLL_CTL_DEL, fd, NULL);
+  }
+  if (watch != NULL) {
+    *watch = (struct FdWatch){.waiterIndex = -1};
   }
 
   int result = close(fd);
@@ -713,7 +769,7 @@ int vm_close_fd(struct VM *vm, int fd) {
 }
 
 static void validateClosedFdsLocked(struct VM *vm) {
-  if (vm->readableWaiterCount == 0) {
+  if (vm->unmanagedWaiterCount == 0) {
     return;
   }
 
@@ -727,7 +783,8 @@ static void validateClosedFdsLocked(struct VM *vm) {
   }
   vm->nextFdValidationNs = nowNs + FD_VALIDATION_INTERVAL_MS * UINT64_C(1000000);
   for (int i = 0; i < vm->fdWaiterCapacity; i++) {
-    if (vm->fdWaiters[i].active && !vm->fdWaiters[i].ownsFd) {
+    struct FdWaiter *waiter = &vm->fdWaiters[i];
+    if (waiter->active && !waiter->ownsFd && !vm->fdWatches[waiter->fd].managed) {
       validateReadableWaiterLocked(vm, i);
     }
   }
@@ -740,7 +797,7 @@ static int processEvents(struct VM *vm, enum EventPollMode mode) {
   if (mode == EVENTS_BLOCKING) {
     // Leave eventLock available for FD registration and close while waiting.
     pthread_mutex_lock(&vm->eventLock);
-    timeout = vm->readableWaiterCount > 0 ? FD_VALIDATION_INTERVAL_MS : -1;
+    timeout = vm->unmanagedWaiterCount > 0 ? FD_VALIDATION_INTERVAL_MS : -1;
     pthread_mutex_unlock(&vm->eventLock);
   } else if (pthread_mutex_trylock(&vm->eventLock) != 0) {
     return 0;
@@ -771,7 +828,10 @@ static int processEvents(struct VM *vm, enum EventPollMode mode) {
         vm->fdWaiters[index].generation != generation) {
       continue;
     }
-    struct GreenThread *gt = detachFdWaiterLocked(vm, (int)index, true, 0);
+    // Managed watches are never rearmed by raw-close validation.
+    bool managed = vm->fdWatches[vm->fdWaiters[index].fd].managed;
+    struct GreenThread *gt = detachFdWaiterLocked(vm, (int)index,
+                                                 managed ? FD_KEEP_DISABLED : FD_REMOVE, 0);
     queued += completePark(vm, gt);
   }
   // Linux can remove a raw-closed descriptor without reporting readiness.

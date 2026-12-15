@@ -72,23 +72,27 @@ static bool runNative(struct Work* work, int workers){
     return runPthreads(runNativeWorker, work, 0, workers);
 }
 
+static bool runGreenJobs(struct VM* vm, struct Work* work){
+    for (int i = 0; i < work->count; i++) {
+        if (vm_spawn(vm, work->run, jobAt(work, (unsigned int)i)) < 0) {
+            perror("vm_spawn");
+            return false;
+        }
+    }
+    bool ok = vm_run(vm) == 0;
+    if (!ok) {
+        perror("vm_run");
+    }
+    return ok;
+}
+
 static bool runGreen(struct Work* work, int workers){
     struct VM vm;
     if (vm_init(&vm, workers) != 0) {
         perror("vm_init");
         return false;
     }
-    for (int i = 0; i < work->count; i++) {
-        if (vm_spawn(&vm, work->run, jobAt(work, (unsigned int)i)) < 0) {
-            perror("vm_spawn");
-            vm_destroy(&vm);
-            return false;
-        }
-    }
-    bool ok = vm_run(&vm) == 0;
-    if (!ok) {
-        perror("vm_run");
-    }
+    bool ok = runGreenJobs(&vm, work);
     vm_destroy(&vm);
     return ok;
 }
@@ -410,7 +414,30 @@ static bool openIoLane(struct IoLane* lane, enum Mode mode){
     return false;
 }
 
-static bool timeIo(struct IoServer* server, enum Mode mode, int workers, uint64_t* elapsed){
+#ifdef MNSCHEDULER_VM_MANAGED_FDS
+static bool runManagedIo(const struct IoServer* server, struct Work* work, int workers){
+    struct VM vm;
+    if (vm_init(&vm, workers) != 0) {
+        perror("vm_init");
+        return false;
+    }
+    bool ok = true;
+    for (int i = 0; i < server->count; i++) {
+        if (vm_manage_fd(&vm, server->lanes[i].client) != 0) {
+            perror("vm_manage_fd");
+            ok = false;
+            break;
+        }
+    }
+    // Destroying the VM removes the watches. The caller closes the sockets.
+    ok = ok && runGreenJobs(&vm, work);
+    vm_destroy(&vm);
+    return ok;
+}
+#endif
+
+static bool timeIo(struct IoServer* server, enum Mode mode, int workers, bool managed,
+                   uint64_t* elapsed){
     pthread_t responder;
     uint64_t start = nowNs(CLOCK_MONOTONIC);
     int error = pthread_create(&responder, NULL, runIoServer, server);
@@ -421,7 +448,19 @@ static bool timeIo(struct IoServer* server, enum Mode mode, int workers, uint64_
     struct Work work = {
         .run = runIoLane, .jobs = server->lanes, .jobSize = sizeof(*server->lanes), .count = server->count,
     };
-    bool ok = mode == REACTOR ? runReactors(server, workers) : runWork(mode, &work, workers);
+#ifndef MNSCHEDULER_VM_MANAGED_FDS
+    (void)managed;
+#endif
+    bool ok;
+    if (mode == REACTOR) {
+        ok = runReactors(server, workers);
+#ifdef MNSCHEDULER_VM_MANAGED_FDS
+    } else if (managed) {
+        ok = runManagedIo(server, &work, workers);
+#endif
+    } else {
+        ok = runWork(mode, &work, workers);
+    }
     if (!ok) {
         shutdownClients(server->lanes, server->count);
     }
@@ -438,7 +477,8 @@ static int compareLatency(const void* a, const void* b){
     return (left > right) - (left < right);
 }
 
-static int benchmarkIo(enum Mode mode, int requests, int concurrency, int delayMs, int workers, int cpuRounds){
+static int benchmarkIo(enum Mode mode, int requests, int concurrency, int delayMs,
+                       int workers, int cpuRounds, bool managed){
     struct IoLane* lanes = calloc((size_t)concurrency, sizeof(*lanes));
     struct pollfd* fds = calloc(2 * (size_t)concurrency, sizeof(*fds));
     uint64_t* latency = calloc((size_t)requests, sizeof(*latency));
@@ -470,7 +510,7 @@ static int benchmarkIo(enum Mode mode, int requests, int concurrency, int delayM
     };
     uint64_t elapsed;
     uint64_t cpuStart = nowNs(CLOCK_PROCESS_CPUTIME_ID);
-    if (!timeIo(&server, mode, workers, &elapsed)) {
+    if (!timeIo(&server, mode, workers, managed, &elapsed)) {
         fprintf(stderr, "I/O benchmark stopped before all requests received replies\n");
         goto cleanup;
     }
@@ -517,6 +557,10 @@ int main(int argc, char** argv){
         return 0;
     }
     if (argc >= 3) {
+        bool managed = false;
+#ifdef MNSCHEDULER_VM_MANAGED_FDS
+        managed = strcmp(argv[2], "green-managed") == 0;
+#endif
         enum Mode mode = strcmp(argv[2], "green") == 0 ? GREEN
                          : strcmp(argv[2], "pthread") == 0 ? PTHREAD
                          : strcmp(argv[2], "reactor") == 0 ? REACTOR : SERIAL;
@@ -528,7 +572,11 @@ int main(int argc, char** argv){
                 return benchmarkFibonacci(mode, n, workers);
             }
         }
-        if ((argc == 7 || argc == 8) && strcmp(argv[1], "io") == 0 && mode != SERIAL) {
+        if ((argc == 7 || argc == 8) && strcmp(argv[1], "io") == 0 &&
+            (mode != SERIAL || managed)) {
+            if (managed) {
+                mode = GREEN;
+            }
             int requests = nonnegativeInt(argv[3]);
             int concurrency = nonnegativeInt(argv[4]);
             int delayMs = nonnegativeInt(argv[5]);
@@ -538,12 +586,13 @@ int main(int argc, char** argv){
                                : workers <= MAX_WORKERS && (mode == GREEN || workers <= concurrency);
             if (concurrency > 0 && concurrency <= requests && concurrency <= MAX_EVENT_WAITERS
                 && delayMs > 0 && workers > 0 && validWorkers && cpuRounds >= 0) {
-                return benchmarkIo(mode, requests, concurrency, delayMs, workers, cpuRounds);
+                return benchmarkIo(mode, requests, concurrency, delayMs, workers, cpuRounds,
+                                   managed);
             }
         }
     }
     fprintf(stderr, "usage: %s fib serial|green|pthread n workers\n"
-                    "       %s io green|pthread|reactor requests concurrency delay_ms workers [cpu_rounds]\n",
+                    "       %s io green|green-managed|pthread|reactor requests concurrency delay_ms workers [cpu_rounds]\n",
             argv[0], argv[0]);
     return 2;
 }

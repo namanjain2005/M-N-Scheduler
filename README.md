@@ -47,6 +47,14 @@ The scheduler also checks for descriptors closed or replaced through raw
 system calls. Coordinate close with other users of the fd number if it can be
 reused before they finish.
 
+For long-lived sockets, call `vm_manage_fd(&vm, fd)` before the first wait to
+opt in to epoll registration reuse. After a readiness event, the VM keeps the
+disabled one-shot registration and rearms it on the next parked read. While
+the VM exists, close an opted-in fd through `gt_close()` in that VM or
+`vm_close_fd(&vm, fd)`. Close through the VM before replacing the fd number.
+`vm_destroy()` releases the registrations and the caller retains ownership of
+the open descriptors.
+
 `vm_spawn()` accepts work before a run and while the VM is active. Each
 admitted task reserves one of the VM's 16,384 global ready slots until it
 finishes. Spawn returns `EAGAIN` if that budget or the target local deque
@@ -87,6 +95,17 @@ Both parallel runtimes time worker startup, execution, and cleanup. The I/O
 timer starts after the sockets and timers have been created. Customize the
 sweeps with `SCALING_ARGS` and select Python with `PYTHON`, for example
 `make bench-scaling SCALING_ARGS='--fib-workers 1 2 4 8 --concurrency 1 8 32'`.
+
+Use `green-managed` to measure registration reuse with the scaling benchmark.
+These commands use four workers, 256 socket lanes, a 2 ms reply delay, and
+16,384 CPU iterations per reply.
+
+```sh
+make build/bin/scaling_benchmark
+./build/bin/scaling_benchmark io green         16384 256 2 4 16384
+./build/bin/scaling_benchmark io green-managed 16384 256 2 4 16384
+./build/bin/scaling_benchmark io reactor       16384 256 2 4 16384
+```
 
 Pass `--baseline PATH` to compare two scheduler builds in the same shuffled
 rounds. Build both binaries with the same version of
