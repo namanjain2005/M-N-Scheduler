@@ -53,9 +53,10 @@ stops accepting work for that run. After `vm_run()` returns, submissions can
 prepare the next run. Call `vm_destroy()` once the run and submissions have
 finished.
 
-See [Scheduler correctness arguments](docs/scheduler-correctness.md) for
-proofs of queue publication, single claims, park/wake handoff, and shutdown
-admission.
+Run `make test` on Linux for the scheduler tests and the deterministic deque
+and VM probes. The [scheduler correctness arguments](docs/scheduler-correctness.md)
+state each invariant, explain why it holds, and link to the checks that
+exercise it.
 
 See [Single-task versus half-queue stealing](docs/steal-benchmark.md) for
 wall time and victim-queue transfer counts on balanced and concentrated work.

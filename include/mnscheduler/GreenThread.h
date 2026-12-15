@@ -32,7 +32,7 @@ struct GreenThread {
     bool vmOwned;
     int waiterIndex;
     int waitError;
-    struct GreenThread* overflowNext;
+    struct GreenThread* globalQueueNext;
     void* stack; // stack mem
     size_t stack_size;
     GreenThreadFn fn;

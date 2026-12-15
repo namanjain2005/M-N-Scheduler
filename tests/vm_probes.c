@@ -1,0 +1,220 @@
+#define _GNU_SOURCE
+
+#include "mnscheduler/VM.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/epoll.h>
+#include <unistd.h>
+
+#define REQUIRE(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); \
+        abort(); \
+    } \
+} while (0)
+
+struct StartupProbe {
+    struct VM* vm;
+    int failCreateAt;
+    int creates;
+    int joins;
+};
+
+static struct StartupProbe* startup;
+static struct epoll_event replayEvent;
+static int replayCount;
+static bool forbidBlockingPoll;
+
+static void countRun(void* arg){
+    (*(int*)arg)++;
+}
+
+static int probeThreadCreate(pthread_t* thread, const pthread_attr_t* attr,
+                             void* (*entry)(void*), void* arg){
+    if (startup != NULL && ++startup->creates == startup->failCreateAt) {
+        return EAGAIN;
+    }
+    return pthread_create(thread, attr, entry, arg);
+}
+
+static int probeThreadJoin(pthread_t thread, void** result){
+    if (startup != NULL) {
+        startup->joins++;
+        struct VM* vm = startup->vm;
+        int rejectedRuns = 0;
+        // vm_run has left its wait loop, but has yet to open the next run.
+        REQUIRE(vm->runState == VM_STOPPING);
+        REQUIRE(vm->liveWorkers == 0);
+        REQUIRE(vm_spawn(vm, countRun, &rejectedRuns) == -1 && errno == ESHUTDOWN);
+        REQUIRE(vm_run(vm) == -1 && errno == EBUSY);
+    }
+    return pthread_join(thread, result);
+}
+
+static int probeEpollWait(int epollFd, struct epoll_event* events, int maxEvents, int timeout){
+    REQUIRE(!forbidBlockingPoll || timeout == 0);
+    if (replayCount == 0) {
+        return epoll_wait(epollFd, events, maxEvents, timeout);
+    }
+    REQUIRE(maxEvents >= replayCount);
+    int count = replayCount;
+    for (int i = 0; i < count; i++) {
+        events[i] = replayEvent;
+    }
+    replayCount = 0;
+    return count;
+}
+
+// Exercise the production call sites with controllable syscall results.
+#define pthread_create probeThreadCreate
+#define pthread_join probeThreadJoin
+#define epoll_wait probeEpollWait
+#include "../src/VM.c"
+#undef epoll_wait
+#undef pthread_join
+#undef pthread_create
+
+static void checkStartupAndShutdown(void){
+    struct VM vm;
+    int executed = 0;
+    REQUIRE(vm_init(&vm, 2) == 0);
+    REQUIRE(vm_spawn(&vm, countRun, &executed) > 0);
+    struct StartupProbe probe = {.vm = &vm, .failCreateAt = 2};
+    startup = &probe;
+    REQUIRE(vm_run(&vm) == -1 && errno == EAGAIN);
+    REQUIRE(probe.creates == 2 && probe.joins == 1);
+    REQUIRE(executed == 0);
+    REQUIRE(atomic_load(&vm.activeThreadCount) == 1);
+    REQUIRE(vm.runState == VM_IDLE);
+
+    // A successful retry drains the preloaded task and closes admission at zero.
+    probe = (struct StartupProbe){.vm = &vm};
+    REQUIRE(vm_run(&vm) == 0);
+    REQUIRE(probe.creates == 2 && probe.joins == 2);
+    REQUIRE(executed == 1);
+    REQUIRE(atomic_load(&vm.activeThreadCount) == 0);
+    REQUIRE(vm.runState == VM_IDLE);
+    startup = NULL;
+
+    REQUIRE(vm_spawn(&vm, countRun, &executed) > 0);
+    REQUIRE(vm_run(&vm) == 0);
+    REQUIRE(executed == 2);
+    vm_destroy(&vm);
+}
+
+static void checkStaleAndDuplicateEvents(void){
+    struct VM vm;
+    int oldPipe[2], newPipe[2];
+    int unused = 0;
+    REQUIRE(vm_init(&vm, 1) == 0);
+    REQUIRE(pipe(oldPipe) == 0 && pipe(newPipe) == 0);
+    struct GreenThread* old = gt_create(1, countRun, &unused);
+    struct GreenThread* next = gt_create(2, countRun, &unused);
+    REQUIRE(old != NULL && next != NULL);
+    REQUIRE(vm_register_readable(&vm, old, oldPipe[0]) == 0);
+    int index = old->waiterIndex;
+    uint32_t oldGeneration = vm.fdWaiters[index].generation;
+    REQUIRE(write(oldPipe[1], "x", 1) == 1);
+    // Capture the event a blocking poller could hold while another thread closes.
+    REQUIRE(epoll_wait(vm.epollFd, &replayEvent, 1, 0) == 1);
+    REQUIRE(vm_close_fd(&vm, oldPipe[0]) == 0);
+    REQUIRE(worker_find_runnable_thread(&vm.workers[0]) == old);
+    REQUIRE(old->waitError == EBADF);
+
+    REQUIRE(vm_register_readable(&vm, next, newPipe[0]) == 0);
+    REQUIRE(next->waiterIndex == index);
+    REQUIRE(vm.fdWaiters[index].generation != oldGeneration);
+    replayCount = 1;
+    REQUIRE(worker_find_runnable_thread(&vm.workers[0]) == NULL);
+    REQUIRE(replayCount == 0 && next->waiterIndex == index);
+    REQUIRE(atomic_load(&vm.eventWaiterCount) == 1);
+
+    REQUIRE(write(newPipe[1], "x", 1) == 1);
+    REQUIRE(epoll_wait(vm.epollFd, &replayEvent, 1, 0) == 1);
+    replayCount = 2;
+    REQUIRE(worker_find_runnable_thread(&vm.workers[0]) == next);
+    REQUIRE(next->waitError == 0 && next->waiterIndex == -1);
+    REQUIRE(atomic_load(&vm.eventWaiterCount) == 0);
+    REQUIRE(worker_find_runnable_thread(&vm.workers[0]) == NULL);
+    vm_destroy(&vm);
+    gt_destroy(next);
+    gt_destroy(old);
+    close(oldPipe[1]);
+    close(newPipe[0]);
+    close(newPipe[1]);
+}
+
+static void checkParkRollback(void){
+    struct VM vm;
+    int fds[2];
+    int unused = 0;
+    REQUIRE(vm_init(&vm, 1) == 0);
+    REQUIRE(pipe(fds) == 0);
+    struct GreenThread* task = gt_create(1, countRun, &unused);
+    REQUIRE(task != NULL);
+    REQUIRE(write(fds[1], "x", 1) == 1);
+    int firstFree = vm.freeFdWaiterHead;
+    // Stand in for a failed context save, with and without a delivered event.
+    for (int delivered = 0; delivered <= 1; delivered++) {
+        atomic_store(&task->parkHandoff, false);
+        REQUIRE(vm_register_readable(&vm, task, fds[0]) == 0);
+        REQUIRE(vm.fdToWaiter[fds[0]] == firstFree);
+        if (delivered) {
+            vm_process_events(&vm);
+            REQUIRE(task->waiterIndex == -1);
+            REQUIRE(atomic_load(&task->parkHandoff));
+            REQUIRE(isGlobalRunQueueEmpty(&vm.globalQueue));
+        }
+        vm_abort_park(&vm, task);
+        vm_process_events(&vm);
+        REQUIRE(task->state == RUNNING && task->waiterIndex == -1);
+        REQUIRE(vm.freeFdWaiterHead == firstFree && vm.fdToWaiter[fds[0]] == -1);
+        REQUIRE(vm.readableWaiterCount == 0 && atomic_load(&vm.eventWaiterCount) == 0);
+        REQUIRE(isGlobalRunQueueEmpty(&vm.globalQueue));
+    }
+    int closedFd = dup(fds[0]);
+    REQUIRE(closedFd >= 0 && close(closedFd) == 0);
+    REQUIRE(vm_register_readable(&vm, task, closedFd) == -1 && errno == EBADF);
+    REQUIRE(vm.freeFdWaiterHead == firstFree);
+    REQUIRE(closedFd >= vm.fdToWaiterSize || vm.fdToWaiter[closedFd] == -1);
+    REQUIRE(task->state == RUNNING && task->waiterIndex == -1);
+    REQUIRE(vm.readableWaiterCount == 0 && atomic_load(&vm.eventWaiterCount) == 0);
+    vm_destroy(&vm);
+    gt_destroy(task);
+    close(fds[0]);
+    close(fds[1]);
+}
+
+static void checkPublicationAfterIdleSnapshot(void){
+    struct VM vm;
+    int unused = 0;
+    REQUIRE(vm_init(&vm, 1) == 0);
+    struct GreenThread* task = gt_create(1, countRun, &unused);
+    REQUIRE(task != NULL);
+    vm.workGeneration = UINT64_MAX;
+    REQUIRE(worker_find_runnable_thread(&vm.workers[0]) == NULL);
+    uint64_t snapshot = vm_work_generation(&vm);
+    REQUIRE(vm_enqueue_ready_thread(&vm, task) == 0);
+    REQUIRE(vm_enqueue_ready_thread(&vm, task) == 0);
+    REQUIRE(vm_work_generation(&vm) == 0);
+    forbidBlockingPoll = true;
+    REQUIRE(!vm_wait_for_work(&vm, snapshot));
+    forbidBlockingPoll = false;
+    REQUIRE(!atomic_load(&vm.blockingPoller));
+    REQUIRE(worker_find_runnable_thread(&vm.workers[0]) == task);
+    REQUIRE(atomic_load(&task->queued) == 0);
+    REQUIRE(worker_find_runnable_thread(&vm.workers[0]) == NULL);
+    vm_destroy(&vm);
+    gt_destroy(task);
+}
+
+int main(void){
+    checkStartupAndShutdown();
+    checkStaleAndDuplicateEvents();
+    checkParkRollback();
+    checkPublicationAfterIdleSnapshot();
+    puts("PASS 4 VM probes");
+    return 0;
+}

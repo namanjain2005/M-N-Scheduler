@@ -439,6 +439,53 @@ static void test_readiness_before_park_is_deferred_until_context_is_saved(void){
     close(fds[1]);
 }
 
+static void waitForLateReadiness(void* arg){
+    struct EarlyWakeTask* task = arg;
+    if (gt_wait_readable(task->readFd) == 0) {
+        task->completedWaits++;
+    }
+}
+
+static void test_saved_context_stays_parked_until_readiness(void){
+    struct VM vm;
+    int fds[2];
+    int result = makePipe(fds);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        return;
+    }
+
+    result = vm_init(&vm, 1);
+    CHECK_EQ_INT(result, 0);
+    if (result == 0) {
+        struct EarlyWakeTask task = {.readFd = fds[0]};
+        struct GreenThread* gt = gt_create(1, waitForLateReadiness, &task);
+        CHECK(gt != NULL);
+        if (gt != NULL) {
+            struct Worker* worker = &vm.workers[0];
+            gt_run_on_worker(worker, gt);
+            CHECK_EQ_INT(gt->state, WAITING);
+            CHECK(atomic_load(&gt->parkHandoff));
+            CHECK_EQ_INT(atomic_load(&vm.eventWaiterCount), 1);
+            CHECK(worker_find_runnable_thread(worker) == NULL);
+            CHECK_EQ_INT(write(fds[1], "x", 1), 1);
+            struct GreenThread* ready = worker_find_runnable_thread(worker);
+            CHECK(ready == gt);
+            if (ready == gt) {
+                gt_run_on_worker(worker, ready);
+                CHECK_EQ_INT(task.completedWaits, 1);
+                CHECK_EQ_INT(gt->state, DONE);
+            }
+            CHECK_EQ_INT(atomic_load(&vm.eventWaiterCount), 0);
+            CHECK(worker_find_runnable_thread(worker) == NULL);
+        }
+        vm_destroy(&vm);
+        gt_destroy(gt);
+    }
+    close(fds[0]);
+    close(fds[1]);
+}
+
 enum { EXTRA_READY_TASKS = 88 };
 
 struct ReadyQueueLoad {
@@ -456,7 +503,7 @@ static void waitDuringQueueLoad(void* arg){
     }
 }
 
-static void yieldWithFullQueues(void* arg){
+static void yieldWithFullLocalQueue(void* arg){
     struct ReadyQueueLoad* load = arg;
     for (int i = 0; i < MAX_QUEUE_SIZE; i++) {
         CHECK(gt_spawn(noopThread, NULL) > 0);
@@ -466,7 +513,7 @@ static void yieldWithFullQueues(void* arg){
 }
 
 static void spawnMoreReadyWaiters(void* arg){
-    CHECK(gt_spawn(yieldWithFullQueues, arg) > 0);
+    CHECK(gt_spawn(yieldWithFullLocalQueue, arg) > 0);
     for (int i = 0; i < EXTRA_READY_TASKS + 1; i++) {
         CHECK(gt_spawn(waitDuringQueueLoad, arg) > 0);
     }
@@ -480,7 +527,7 @@ static void spawnReadyWaiters(void* arg){
     }
 }
 
-static void test_full_run_queues_preserve_woken_and_yielded_tasks(void){
+static void test_wake_and_yield_survive_a_full_local_queue(void){
     int fds[2];
     int result = makePipe(fds);
     CHECK_EQ_INT(result, 0);
@@ -557,6 +604,37 @@ static void test_global_wakeup_runs_while_local_queue_stays_busy(void){
     close(fds[1]);
 }
 
+static void test_global_fifo_advances_every_61_searches(void){
+    struct VM vm;
+    int result = vm_init(&vm, 1);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        return;
+    }
+
+    struct Worker* worker = &vm.workers[0];
+    struct GreenThread local = {0};
+    struct GreenThread shared[2] = {0};
+    CHECK_EQ_INT(vm_enqueue_ready_thread(&vm, &shared[0]), 0);
+    CHECK_EQ_INT(vm_enqueue_ready_thread(&vm, &shared[1]), 0);
+    atomic_store(&local.queued, 1);
+    CHECK_EQ_INT(worker_enqueue(worker, &local), 0);
+    for (int search = 1; search <= 122; search++) {
+        struct GreenThread* claimed = worker_find_runnable_thread(worker);
+        if (search % 61 == 0) {
+            CHECK(claimed == &shared[search / 61 - 1]);
+        } else {
+            CHECK(claimed == &local);
+        }
+        if (claimed == &local) {
+            atomic_store(&local.queued, 1);
+            CHECK_EQ_INT(worker_enqueue(worker, &local), 0);
+        }
+    }
+    CHECK(isGlobalRunQueueEmpty(&vm.globalQueue));
+    vm_destroy(&vm);
+}
+
 static void markChildRan(void* arg){
     *(bool*)arg = true;
 }
@@ -581,6 +659,40 @@ static void test_local_child_runs_while_parent_yields(void){
         CHECK(childRan);
         vm_destroy(&vm);
     }
+}
+
+static void countLocalSpawn(void* arg){
+    (*(int*)arg)++;
+}
+
+static void fillLocalQueue(void* arg){
+    int* completed = arg;
+    struct VM* vm = gt_current_worker()->vm;
+    for (int i = 0; i < MAX_QUEUE_SIZE; i++) {
+        CHECK(gt_spawn(countLocalSpawn, completed) > 0);
+    }
+    CHECK_EQ_INT(atomic_load(&vm->activeThreadCount), MAX_QUEUE_SIZE + 1);
+    CHECK_EQ_INT(gt_spawn(countLocalSpawn, completed), -1);
+    CHECK_EQ_INT(errno, EAGAIN);
+    CHECK_EQ_INT(atomic_load(&vm->activeThreadCount), MAX_QUEUE_SIZE + 1);
+    CHECK_EQ_INT(runQueueSize(vm->workers[0].run_queue), MAX_QUEUE_SIZE);
+    CHECK(isGlobalRunQueueEmpty(&vm->globalQueue));
+}
+
+static void test_full_local_spawn_rolls_back_admission(void){
+    struct VM vm;
+    int result = vm_init(&vm, 1);
+    CHECK_EQ_INT(result, 0);
+    if (result != 0) {
+        return;
+    }
+
+    int completed = 0;
+    CHECK(vm_spawn(&vm, fillLocalQueue, &completed) > 0);
+    CHECK_EQ_INT(vm_run(&vm), 0);
+    CHECK_EQ_INT(completed, MAX_QUEUE_SIZE);
+    CHECK_EQ_INT(atomic_load(&vm.activeThreadCount), 0);
+    vm_destroy(&vm);
 }
 
 struct ExternalSpawnTest {
@@ -1091,12 +1203,12 @@ static void test_run_queue_supports_chase_lev_push_pop_and_steal(void){
     gt_destroy(third);
 }
 
-static void test_global_run_queue_preserves_fifo_across_overflow(void){
+static void test_global_run_queue_preserves_fifo_and_limits_batch_to_local_space(void){
     struct GlobalRunQueue queue;
     struct RunQueue local;
     struct GreenThread tasks[6] = {0};
 
-    int result = initGlobalRunQueue(&queue, 2);
+    int result = initGlobalRunQueue(&queue);
     CHECK_EQ_INT(result, 0);
     if (result != 0) {
         return;
@@ -1113,18 +1225,26 @@ static void test_global_run_queue_preserves_fifo_across_overflow(void){
         CHECK_EQ_INT(enqueueGlobalRunQueue(&queue, &tasks[i]), 0);
     }
     CHECK(dequeueGlobalRunQueue(&queue) == &tasks[0]);
-    // The ring now has space, but the new entry joins the existing overflow.
+    CHECK(tasks[0].globalQueueNext == NULL);
     CHECK_EQ_INT(enqueueGlobalRunQueue(&queue, &tasks[5]), 0);
+    CHECK_EQ_INT(queue.count, 5);
     CHECK(stealHalfGlobalRunQueue(&queue, &local) == &tasks[1]);
     CHECK(!isGlobalRunQueueEmpty(&queue));
+    CHECK_EQ_INT(queue.count, 2);
     // A full destination still allows the first entry to be returned.
     CHECK(stealHalfGlobalRunQueue(&queue, &local) == &tasks[4]);
     CHECK(dequeueRunQueue(&local) == &tasks[3]);
     CHECK(dequeueRunQueue(&local) == &tasks[2]);
     CHECK(stealGlobalRunQueue(&queue) == &tasks[5]);
     CHECK(isGlobalRunQueueEmpty(&queue));
+    CHECK_EQ_INT(queue.count, 0);
+    CHECK(queue.head == NULL && queue.tail == NULL);
     CHECK(stealHalfGlobalRunQueue(&queue, &local) == NULL);
     CHECK(dequeueGlobalRunQueue(&queue) == NULL);
+
+    CHECK_EQ_INT(enqueueGlobalRunQueue(&queue, &tasks[0]), 0);
+    CHECK(dequeueGlobalRunQueue(&queue) == &tasks[0]);
+    CHECK(isGlobalRunQueueEmpty(&queue));
 
     destroyRunQueue(&local);
     destroyGlobalRunQueue(&queue);
@@ -1363,9 +1483,12 @@ int main(void){
     RUN_TEST(test_fd_waiter_capacity_and_slot_reuse);
     RUN_TEST(test_sleep_waiters_can_grow_past_the_readable_limit);
     RUN_TEST(test_readiness_before_park_is_deferred_until_context_is_saved);
-    RUN_TEST(test_full_run_queues_preserve_woken_and_yielded_tasks);
+    RUN_TEST(test_saved_context_stays_parked_until_readiness);
+    RUN_TEST(test_wake_and_yield_survive_a_full_local_queue);
     RUN_TEST(test_global_wakeup_runs_while_local_queue_stays_busy);
+    RUN_TEST(test_global_fifo_advances_every_61_searches);
     RUN_TEST(test_local_child_runs_while_parent_yields);
+    RUN_TEST(test_full_local_spawn_rolls_back_admission);
     RUN_TEST(test_spawn_from_outside_running_vm_uses_shared_queue);
     RUN_TEST(test_external_spawn_wakes_blocking_worker);
     RUN_TEST(test_local_spawn_wakes_idle_thief);
@@ -1374,7 +1497,7 @@ int main(void){
     RUN_TEST(test_vm_run_integrates_sleep_read_spawn_and_yield);
     RUN_TEST(test_vm_run_handles_many_simultaneous_fd_waits);
     RUN_TEST(test_run_queue_supports_chase_lev_push_pop_and_steal);
-    RUN_TEST(test_global_run_queue_preserves_fifo_across_overflow);
+    RUN_TEST(test_global_run_queue_preserves_fifo_and_limits_batch_to_local_space);
     RUN_TEST(test_run_queue_preserves_entries_across_index_rollover);
     RUN_TEST(test_idle_worker_steals_oldest_half);
     RUN_TEST(test_half_steal_respects_capacity_across_index_rollover);

@@ -1,304 +1,415 @@
 # Scheduler correctness arguments
 
-The arguments below cover the C11 ordering of the worker-local Chase–Lev
-deques, the shared FIFO, and the scheduler transitions that connect them.
+The scheduler must preserve one execution owner per green thread, keep every
+admitted task accounted for, and resume a parked context only after both the
+context save and the wakeup. Each invariant below states its base case and
+the operations that can change it. Progress claims state the conditions under
+which a worker or the kernel must make progress.
 
-## Proof boundaries
+## Assumptions and notation
 
-- During a run, only the owner of a local deque writes its `bottom` and
-  slots. Other workers can claim work from `top`. Before startup, submitters
-  can seed the deques under `lifecycleLock`. Startup takes that mutex before
-  creating workers, and each worker passes through it before dispatching.
-  An external `vm_spawn()` that observes `VM_RUNNING` under the lock
-  submits to the shared queue. The manual runner is for a quiescent VM.
-  [VM.c](../src/VM.c#L296) · [Worker.c](../src/Worker.c#L168)
-- `lifecycleLock` protects external admission and lifecycle transitions.
-  `GlobalRunQueue` has its own mutex for the shared ring and overflow list.
-  External admission can acquire the queue mutex while holding
-  `lifecycleLock`, and the event path can acquire it while holding
-  `eventLock`. The queue module acquires only its own mutex. It releases
-  that mutex before returning a task for dispatch. Worker-local deque
-  operations use C11 atomics, and a shared-queue poll takes the queue mutex
-  even when the FIFO is empty.
-  [GlobalRunQueue.c](../src/GlobalRunQueue.c)
-- The VM and its queues live until workers and external callers have
-  finished. The active count fits in its counter. A steal attempt cannot
-  remain suspended across a full cycle of the victim's `size_t` top counter.
-  The fixed ring capacity is below half of the index range. The local
-  algorithm uses no mutex. Its progress depends on the implementation of
-  the atomic index and slot types.
-- A task can set `READY` or `WAITING` while it still owns its stack. The
-  scheduler publishes it after the context switch, as described in §2 and
-  §3. [GreenThread.c](../src/GreenThread.c)
+- During a run, one worker owns each local deque. Its owner writes the slots
+  and `bottom`. Peers can advance `top`. Before startup, `lifecycleLock`
+  serializes submitters that seed local queues and hands them off to workers.
+  External submissions during the run use the shared queue. The manual runner
+  and standalone queue tests operate under their respective ownership rules.
+  [VM admission](../src/VM.c#L296) · [Worker startup](../src/Worker.c#L168)
+- The VM outlives its workers and external callers. Callers use the wait and
+  ready helpers for their intended state transitions, and coordinate ownership
+  of the FDs they use. The runtime relies on its Linux target's epoll,
+  eventfd, and context switching behavior, including transferring a saved
+  context to a different worker.
+- Logical indices lift the stored `size_t` counters to integers. Capacity
+  `C` is a power of two below half the counter range. An outstanding
+  top claim must finish before the same numeric top recurs after a full
+  cycle. Likewise, a stale epoll event must expire before its slot repeats
+  the same 32-bit generation, and a park snapshot must span fewer than
+  2^64 work notifications. The task and waiter counts fit their types.
+- The deque arguments use C11 happens-before, per-object modification order,
+  and the total order of sequentially consistent (SC) operations and fences.
+  The shared FIFO uses its own mutex. Admission takes `lifecycleLock` before
+  the shared queue lock. Event delivery can take the shared queue lock or
+  `idleLock` under `eventLock`. The blocking poller releases `idleLock`
+  before acquiring `eventLock` or waiting in epoll.
+  [C11 draft N1570 §5.1.2.4](https://www.sigbus.info/n1570#5.1.2.4) ·
+  [C11 draft N1570 §7.17.3](https://www.sigbus.info/n1570#7.17.3)
 
-## 1. A thief cannot take a new entry before publication
+## 1. The local ring bounds and publishes its entries
 
-The owner writes the task's integer-encoded pointer into the slot, executes
-a release fence, then advances `bottom`. A thief reads `bottom` with acquire
-ordering before reading the slot. C11 §7.17.4 ¶3 makes the release fence
-synchronize with an acquire load that reads that publication, or a write
-in the hypothetical release sequence headed by it. The owner can lower
-`bottom` later and a thief that acquires that same-owner store still
-sees the earlier initialization for any entry the store leaves visible.
-Preloaded tasks are also ordered by the startup handoff.
-[RunQueue.c](../src/RunQueue.c#L56) ·
-[C11 draft N1570 §7.17.4](https://www.sigbus.info/n1570#7.17.4)
+**Invariant.** Between owner operations, the live interval `[top, bottom)`
+has length in `[0, C]`. The physical slot of logical index `i` is
+`i & (C - 1)`. A thief that claims an entry reads its initialized slot.
 
-For a push at logical index `i`, a thief sampling the old `bottom == i`
-can only claim entries with indices below `i`. A thief sampling the new
-`bottom == i + 1` may claim index `i` once it reaches `top`. The slot is
-already published at that point. A thief can claim older work while the
-owner prepares this push.
+**Preservation.** Initially both indices are zero. A push can add one slot
+only when the owner's distance check leaves room. A stale top observation
+can make that check conservative. Steals can only advance top. A pop
+tentatively decrements bottom. If the result is behind top, it restores
+bottom and returns empty. If they meet, the one claimant advances top and
+the owner restores bottom to match. Otherwise the decrement removes the
+newest slot. A batch can extend the live interval only by the bounded number
+of entries in §3. The transient empty decrement is one behind, which is
+outside the live unsigned-distance range even at rollover. Concurrent
+size samples are hints. A thief validates the count and must still win its
+claim. [Local ring operations](../src/RunQueue.c#L56)
 
-## 2. Two workers cannot claim the same ready entry
+For a push at `i`, bottom must be above `i` for a successful claim at that
+index. The owner writes the slot, issues a release fence, and publishes
+`bottom = i + 1`. A thief's acquire load of bottom synchronizes with the
+fence if it reads that store or a later same-owner store in its hypothetical
+release sequence. Earlier entries surviving the later store retain their
+publication ordering. The startup mutex handoff supplies the ordering for
+preloaded slots across the change of owner. The checks in §2 account for
+a concurrent pop or reuse. [C11 draft N1570 §7.17.4 ¶3](https://www.sigbus.info/n1570#7.17.4)
 
-**One claim per position.** A thief must CAS `top` from its sampled
-position to the next position. Of competing thieves sampling the same
-position, only one can succeed. The owner normally removes the newest
-entry by lowering `bottom`. When it reaches the final entry, it competes
-for that same `top` CAS. The paired sequentially consistent fences around
-the owner's and thief's index observations are the Chase–Lev protocol for
-keeping these cases consistent. Suppose the owner lowers `bottom` to
-`i` to pop slot `i`, while a thief samples `top == i` and attempts to
-claim that same publication.
+**Checks.** [Push publication probe](../tests/run_queue_probes.c#L89) pauses
+after the slot write and verifies that only the older entry is claimable.
+[Ring rollover test](../tests/scheduler_tests.c#L1253) crosses zero with two
+live entries, rejects a full push, and still claims both original entries.
 
-| Order of the sequentially consistent fences | What is forced |
+## 2. Each local entry has at most one claimant
+
+**Invariant.** Each published entry can be removed once. The same physical
+slot and even the same logical bottom index can hold successive entries.
+
+**Preservation.** Successful top CAS operations advance top by one in its
+modification order. At most one thief wins a given top, and a last-entry
+owner pop must use that same CAS. Consider an owner decrement to `i` and
+a thief attempting to claim the same publication at `top == i`. Let
+`F_O` and `F_T` be the SC fences in those operations.
+
+| Fence order | Consequence |
 | --- | --- |
-| Owner fence first | The thief's `bottom` load sees the owner's reduction to `i` or a later write. The reduction excludes slot `i`. If an owner pop without a CAS is followed by a later write that exposes `i` again, that write publishes a new entry there. |
-| Thief fence first | The successful CAS that established `top == i` precedes the thief fence through its acquire load. The owner's post-fence load therefore sees `top >= i` in logical index order. At equality the owner needs the same CAS to claim `i`. Above it, the owner has no entry to return for this pop. If `i` is the initial top, there is no earlier top for the owner to read. |
+| `F_O < F_T` | C11 §7.17.3 ¶11 orders the thief's bottom observation at the owner's decrement or a later store. The decrement excludes `i`. If a later store again exposes `i` after the owner removes it as the newest of several entries, it follows a fresh push at `i`. If the owner is restoring bottom after the last-entry attempt, the top CAS decides ownership. |
+| `F_T < F_O` | If `i` was established by a top CAS, that CAS happens before `F_T` through the acquire top load. By §7.17.3 ¶9 the owner's post-fence top load sees `i` or a later advance. At equality the owner needs the same CAS. Above it the owner returns empty for this pop. When `i` is the initial top, there is no earlier top to read. |
 
-This uses the C11 rules for a load after an SC fence and for a store and
-load separated by two ordered SC fences. The comparisons in the table use
-logical indices. The code uses unsigned distances so crossing zero leaves
-the comparison intact within the ring's distance bound.
-[RunQueue.c](../src/RunQueue.c#L75) ·
+Before reuse on a later ring lap, the owner's capacity check must acquire
+a top advance that released the old position. If a delayed thief wins
+that advance, its slot read is sequenced before the CAS. The CAS or a
+later RMW in its release sequence then orders the read before the reuse.
+Atomic coherence excludes the later overwrite from that read. If a
+different claimant advances top first, the delayed thief may read the
+reused bits, but its stale CAS fails. The code converts the slot bits to
+a pointer only after a successful claim.
+[Owner pop and thief claim](../src/RunQueue.c#L75) ·
 [C11 draft N1570 §7.17.3](https://www.sigbus.info/n1570#7.17.3) ·
 [Lê et al., *Correct and Efficient Work-Stealing for Weak Memory Models*, §5](https://fzn.fr/readings/ppopp13.pdf)
 
-**Reused slots.** A victim ring slot at the sampled `top` cannot be reused
-while that index remains current. Freeing the oldest slot requires a thief
-or the last-item owner pop to advance `top`. A delayed thief can still read
-the reused slot if another claimant advanced `top`, in which case its CAS
-with the old index fails. If the delayed thief itself wins the old claim,
-the owner's acquire load of the advanced `top` must follow that claim
-before allowing reuse for a later lap. The thief's slot load precedes its
-CAS. For reuse, the owner's acquire reads that CAS or a later RMW in its
-release sequence. Atomic read/write coherence then prevents the thief
-from reading that later overwrite. This is why the slot is read before
-the CAS and the loaded integer becomes a pointer only after success.
+**Checks.** The [slot reuse probe](../tests/run_queue_probes.c#L105)
+delays a thief past rollover and reuse after either an owner or another
+thief wins. The [last-entry probe](../tests/run_queue_probes.c#L125)
+forces the thief to win after the owner begins its last-entry pop. The
+[concurrent claim test](../tests/scheduler_tests.c#L1386) checks a per-task
+visit count of one while an owner and three thieves recycle a small ring.
 
-**Batches from a worker-local deque.** The thief first claims one task for
-dispatch. For each additional task, it samples `top` and `bottom` again
-and runs the same single-entry CAS. It stops on an empty or inconsistent
-snapshot, an intervening claim, or its capacity limit. This matters because an owner
-can remove newest entries while leaving `top` unchanged. The successful
-CAS operations give the thief exclusive ownership of the entries it copies
-into its own free slots. It publishes those slots together with a release
-fence and one `bottom` update. A thief of that destination can claim them
-only after this publication. Each copied task remains marked `queued`.
-The destination owner is in the transfer throughout, so the destination's
-`bottom` is fixed while peers can only increase its free space. Every
-successful extra claim becomes one private entry, and the final publish
-moves exactly the copied entries into the destination. The first claim
-goes straight to dispatch. For example, with `[A, B, C, D, E]`, after the
-thief takes `A`, the owner can pop `E, D, C` while leaving `top` unchanged.
-The thief can then take `B`, and its next sample rejects `C` unless the
-owner has since published a new entry there. The original sample sets a
-size limit for the sequence of claims. [RunQueue.c](../src/RunQueue.c#L136)
+## 3. A local batch conserves entries and destination capacity
 
-**One enqueue per ready transition.** A fresh task's `queued` flag and
-active count are set before it becomes visible. For an existing task, the
-yield or wake path claims the right to enqueue by changing `queued` from
-zero to one. Only the worker that wins the queue claim clears `queued`
-before dispatch. A batch can temporarily hold tasks between queues, and a
-publisher can temporarily hold a task before enqueue. Both keep exclusive
-ownership of those tasks until publication. The shared queue applies the
-same task ownership rules with its mutations serialized by its own mutex.
-[VM.c](../src/VM.c) · [Worker.c](../src/Worker.c)
+**Invariant.** If a batch claims `1 + k` source entries, it returns one and
+publishes exactly `k` entries in the destination. Those entries are private
+to the transfer between the source CAS and destination publication.
 
-## 3. A parked stack cannot be resumed before its context is saved
+**Preservation.** After the first claim, let `n` be the original sampled
+count and `f` the sampled destination free slots. The copy loop starts
+with zero copies and takes at most `min(f, floor((n - 1) / 2))` additional
+entries. The destination owner owns bottom for the transfer, so its peers
+can only free further space. Each iteration samples the source again,
+checks the expected next top, and attempts the ordinary one-entry CAS.
+A failure leaves the copy count unchanged. Each success writes one
+private destination slot and increments the copy count. One release fence
+and bottom update publishes exactly the copied interval. The worker clears
+the queued flag of the first entry only when selecting it for dispatch.
+[Batch transfer](../src/RunQueue.c#L136) · [Task selection](../src/Worker.c#L146)
 
-For one park, define two completion events. **S** is the scheduler reaching
-`vm_complete_park()` after the context switch returned with `WAITING`.
-**E** is the event handler reaching the same function after detaching the
-registration and recording readiness or an error. A successfully registered
-wait has at most one E because detachment clears the active slot under
-`eventLock` and later deliveries must match both active slot and generation.
-The worker has one S for that park. [Worker.c](../src/Worker.c#L92) ·
-[VM.c](../src/VM.c#L506) · [VM.c](../src/VM.c#L705)
+**Checks.** The [shrinking victim probe](../tests/run_queue_probes.c#L144)
+forces the owner to pop three newest entries without advancing top and
+checks that the thief copies only the remaining oldest one. The
+[batch publication probe](../tests/run_queue_probes.c#L168) attempts claims
+from both queues before the destination bottom moves. The
+[capacity and rollover test](../tests/scheduler_tests.c#L1308) verifies
+that a single free destination slot caps the transfer.
 
-The running green thread initializes `parkHandoff` to false before it
-registers. Each arrival exchanges true into the flag. The atomic exchanges
-have one modification order and each reads the immediately preceding value.
-The complete transition table for a registered park is:
+## 4. One scheduler path owns each green context
 
-| Arrivals before this step | Incoming arrival | Old flag | Effect |
+**Invariant.** A task has one dispatch right. Its right can be held by
+a publisher, stored in a ready queue, transferred by a batch, or held by a
+worker after a claim. A park temporarily holds the next dispatch right
+until both arrivals complete.
+
+**Preservation.** Spawn initializes a private task and sets `queued = 1`
+before publication. A successful claim grants one worker the right to clear
+it. That worker resumes the task. A cooperative yield can set `READY` on
+the green stack, but the worker first regains its scheduler stack and then
+acquires the next enqueue right with a zero-to-one CAS. Parking can set
+`WAITING` while the green stack still runs. §7 defines when its next
+right is released. Both wake and yield publish only after winning their
+enqueue CAS. A finished task's worker observes `DONE` and retires it.
+The queue ordering in §1 and §5 carries initialization and subsequent
+context writes to the next claimant. `queued` alone does not make a task
+visible or make its context safe to resume.
+[Context state and yield](../src/GreenThread.c#L125) ·
+[Dispatch and retirement](../src/Worker.c#L216) ·
+[Wake enqueue](../src/VM.c#L142)
+
+**Checks.** The [local steal dispatch test](../tests/scheduler_tests.c#L1279)
+checks that copied tasks stay marked queued until they are individually
+claimed. The [idle snapshot probe](../tests/vm_probes.c#L190) requests the
+same ready enqueue twice and checks one queue entry and one flag clear.
+
+## 5. The shared ready queue preserves FIFO order and list structure
+
+**Invariant.** Following `globalQueueNext` from `head` visits exactly
+`count` tasks in enqueue order and ends at `tail`. The empty list has
+both endpoints null. The last task's link is null.
+
+**Preservation.** Initialization sets both endpoints to null and the count
+to zero. Under the queue mutex, insertion clears the incoming task's link,
+joins it to the old tail or installs it as the head, updates the tail, and
+increments the count. The publisher owns the incoming task exclusively by
+§4, so linking it cannot create a cycle. Insertion needs only the link
+already stored in the task. A claim removes the head, clears its link,
+decrements the count, and resets the tail when the remaining list is
+empty. Both updates have a single order under the mutex. A shared batch
+repeats head removal under the lock, returning the first and pushing the
+extras locally. With initial count `n > 0`, it takes at most
+`1 + floor((n - 1) / 2)` entries. Its extra claims are capped by the
+destination's free space, which peers can only increase during the
+transfer. FIFO describes claim order. Different workers or a destination
+LIFO can change execution order.
+[Shared queue operations](../src/GlobalRunQueue.c#L39)
+
+**Checks.** The [shared FIFO test](../tests/scheduler_tests.c#L1206)
+appends a younger task after a removal, checks order across a half-batch
+and a full local destination, then reuses the empty FIFO. The
+[queued wake and yield test](../tests/scheduler_tests.c#L530) builds a
+shared backlog while the local ring is under pressure and counts the
+woken and yielded tasks that eventually run.
+
+## 6. Each registered event has one live waiter identity
+
+**Invariant.** At `eventLock` boundaries, every slot is on the free list
+or is active. An active record links one FD and one task back to its slot.
+`eventWaiterCount` counts active records and `readableWaiterCount`
+counts their caller-owned FDs. An event can detach only the active slot
+whose generation it carries.
+
+**Preservation.** Initialization adds every slot to the free list. Growth
+adds initialized free slots and preserves active indices. Registration takes
+one free slot and increments its generation. A failed epoll ADD returns
+the slot without changing the mappings or counts. Success sets the active
+record and both reverse links, then increments the applicable counts.
+Detachment clears the links, records the result, returns the slot, and
+reduces the counts. An owned timer FD is closed on detachment. The event
+loop checks the index, active bit, and generation under the same lock.
+A duplicate fails the active check, and a delivery carried across slot
+reuse fails the generation check. A raw close or replacement can be
+detected by a missing epoll registration because Linux keys it by FD
+number and open file description. Managed close detaches before closing.
+[Registration and detachment](../src/VM.c#L450) ·
+[Event consumption](../src/VM.c#L705) · [Linux epoll identity](https://man7.org/linux/man-pages/man7/epoll.7.html)
+
+**Checks.** The [capacity and reuse test](../tests/scheduler_tests.c#L272)
+fills the table and checks that one completed wait frees a slot for a new
+registration. The [stale and duplicate event probe](../tests/vm_probes.c#L107)
+replays a captured kernel event after slot reuse, then delivers two copies
+of the new event. Only the current registration produces a successful
+wake. The [rollback probe](../tests/vm_probes.c#L149) also checks the
+free-list and map after a rejected epoll ADD.
+
+## 7. A park resumes only after context save and event completion
+
+**Invariant.** For each successful park, publication requires both
+**S**, the scheduler's arrival after the context is saved, and **E**, the
+arrival that records the event result and detaches the waiter. Each arrival
+can contribute once. An explicit park with no registrar needs exactly one
+caller-provided E.
+
+**Preservation.** The running context initializes `parkHandoff = false`
+before registration. The scheduler contributes S once when it returns
+from the context switch with `WAITING`. §6 supplies at most one E.
+Each arrival exchanges true into the flag with acquire-release ordering.
+
+| Prior arrivals | Incoming arrival | Old flag | Effect |
 | --- | --- | --- | --- |
-| Neither | S or E | false | Record the first arrival. |
-| S only | E | true | E may publish the ready entry. |
-| E only | S | true | S may publish the ready entry. |
-| Both | No arrival remains for this park | true | The single publication right has already been assigned. |
+| None | S or E | false | Record the arrival. |
+| S | E | true | E owns the next ready publication. |
+| E | S | true | S owns the next ready publication. |
+| S and E | None | true | The publication right has been assigned once. |
 
-Only the second arrival obtains the publication right. Thus publication
-implies both S and E, and §2 gives one claimant for that entry. If the scheduler
-arrives first, its release exchange publishes the context save to the event
-handler's acquire exchange. If the event arrives first, its release exchange
-publishes the event result to the scheduler's acquire exchange. The publisher
-sets `READY` before enqueue. The shared queue's unlock and the claimant's
-lock acquisition carry the saved context and event result to the next
-worker. [VM.c](../src/VM.c#L152) · [GreenThread.c](../src/GreenThread.c#L140) ·
-[GlobalRunQueue.c](../src/GlobalRunQueue.c#L44) ·
-[C11 draft N1570 §7.17.3](https://www.sigbus.info/n1570#7.17.3)
+A read-modify-write sees its immediate predecessor in modification order,
+so exactly the second arrival sees true. Its acquire exchange imports
+the first arrival's writes. The shared queue mutex then carries the saved
+context and result to the next claimant. If registration or the context
+save fails, the running green stack rolls back under `eventLock`. Rollback
+either detaches the still-active registration or follows an E that could
+only have been the first arrival. In either case no S happened and no ready
+entry was published.
+[Green-thread park and rollback](../src/GreenThread.c#L140) ·
+[Scheduler arrival](../src/Worker.c#L92) · [Park handoff](../src/VM.c#L152) ·
+[C11 draft N1570 §7.17.3 ¶12](https://www.sigbus.info/n1570#7.17.3)
 
-**Failed park.** When `swapcontext()` returns an error on the green stack,
-S never happened. `vm_abort_park()` takes `eventLock` and either removes the
-active registration or follows an E that already acted as the first arrival.
-After rollback, the active record is gone and neither branch has assigned
-publication rights. The calling green thread is still running and returns
-the original error. [GreenThread.c](../src/GreenThread.c#L162) ·
-[VM.c](../src/VM.c#L615)
+**Checks.** The [event-first test](../tests/scheduler_tests.c#L413) polls
+inside the registrar, checks that the queue stays empty, and repeats the
+same wait after resuming. The [save-first test](../tests/scheduler_tests.c#L449)
+keeps the FD unreadable until after the scheduler returns and checks one
+resume. The [rollback probe](../tests/vm_probes.c#L149) invokes the rollback
+path both before and after E without a scheduler arrival.
 
-The generation check assumes an old kernel event cannot survive until the
-same slot reuses the same 32-bit generation. The counter and this bound are
-part of the event identity contract. [VM.c](../src/VM.c#L450) ·
-[VM.c](../src/VM.c#L705)
+## 8. The active count makes normal shutdown safe
 
-## 4. A full ready ring cannot discard an admitted task
+**Invariant.** The active count equals the number of successful admission
+reservations still outstanding. A reservation starts before its task becomes
+claimable and ends at rejection or retirement. A normal transition to
+`VM_STOPPING` requires zero outstanding reservations at its locked
+recheck.
 
-Let `R` be entries in the global ring in dequeue order, and `O` entries in
-the overflow list in traversal order. The global FIFO is `R` followed by
-`O`. Both start empty. `GlobalRunQueue` reuses the `RunQueue` ring under its
-own mutex, which serializes access to the ring and overflow list. Both
-single-entry claim methods remove the oldest entry by claiming from the
-ring's `top` before consulting the list. The empty check holds the same
-mutex and checks both the ring and the list. [GlobalRunQueue.c](../src/GlobalRunQueue.c#L34)
+**Preservation.** The count starts at zero. Spawn adds one before enqueue.
+A full local queue writes no entry, so spawn undoes exactly its reservation
+and returns `EAGAIN`. A successful spawn retains its count across queue
+transfers, dispatch, yield, and wait. Its worker subtracts once after
+`DONE`. A retiring task can still be undergoing destruction when its
+reservation ends. The worker is joined before the run returns.
 
-| Operation | Effect on the shared FIFO |
+A worker's initial relaxed load is a hint. The transition to normal
+shutdown uses a second load under `lifecycleLock`. If external admission
+wins the lock first, its increment happens before that load and coherence
+requires that increment or a later count. If shutdown wins, the submitter
+sees `VM_STOPPING` and gets `ESHUTDOWN`. The unlocked local admission
+path runs on a parent whose reservation is outstanding through the spawn.
+Consequently local admission cannot create work from zero. Startup
+orders preloaded reservations before worker checks. A runtime error is a
+separate transition that can leave work pending for teardown.
+[Admission](../src/VM.c#L286) · [Idle check and retirement](../src/Worker.c#L168)
+
+**Checks.** The [full local spawn test](../tests/scheduler_tests.c#L682)
+fills the owner's ring from a running parent, checks that the rejected
+child leaves the count unchanged, and drains to zero. The
+[external admission test](../tests/scheduler_tests.c#L727) submits while
+the sole worker is occupied and checks that the accepted backlog drains.
+The [startup and shutdown probe](../tests/vm_probes.c#L79) attempts a
+submission during the join phase and checks the `ESHUTDOWN` branch.
+
+## 9. Startup publishes one outcome and joins all created workers
+
+**Invariant.** No worker dispatches after partial startup failure.
+`liveWorkers` tracks the workers started in the current run that have
+yet to report exit once the startup gate opens. The next run opens
+admission after the join phase.
+
+**Preservation.** `vm_run()` changes `IDLE → STARTING` under
+`lifecycleLock` and holds that lock across worker creation. Workers must
+acquire it before reading the outcome. The creator sets `liveWorkers`
+to the number created and stores either `RUNNING` or `STOPPING` before
+releasing the gate. On failure each created worker takes the exit path
+without dispatch. Each decrements once under the lock. The caller waits
+for zero in a predicate loop, attempts a join for every created thread,
+then sets `IDLE`. A second `vm_run()` during the lifecycle returns
+`EBUSY`.
+[Startup and joins](../src/VM.c#L348) · [Worker entry and exit](../src/Worker.c#L168)
+
+**Check.** The [startup and shutdown probe](../tests/vm_probes.c#L79)
+fails the second creation, verifies the one join and zero dispatches,
+then retries and checks the preloaded task runs once. It also checks the
+successful run's join phase and admission to the following run.
+
+## 10. Local work cannot indefinitely bypass a global entry
+
+**Progress bound.** If a global entry has `k` entries ahead at publication
+and a worker keeps completing queue searches, that worker or a peer claims
+the entry within `61 × (k + 1)` subsequent searches by that worker.
+
+**Proof.** The countdown starts at 61. Each queue search decrements it and
+every 61st search checks the shared FIFO first and resets it. A search that
+misses locally on any other turn also checks the shared FIFO before trying
+peers. Thus each block of 61 subsequent searches contains a global-first
+attempt. While the target remains queued, such an attempt takes the target
+or removes one of its predecessors. By §5, later enqueues cannot increase
+the number of predecessors. The bound counts searches. A cooperative task
+can delay the next search for as long as it runs without yielding, parking,
+or returning. [Queue search](../src/Worker.c#L125)
+
+**Checks.** The [busy-local wake test](../tests/scheduler_tests.c#L579)
+checks that a real wake is dispatched while another green thread keeps
+yielding locally. The [global cadence test](../tests/scheduler_tests.c#L607)
+keeps a local entry available and checks that two shared entries are
+selected in FIFO order on searches 61 and 122.
+
+## 11. Queue publication and idle notification close the sleep race
+
+**Invariant.** For a publication that notifies idle workers, the worker
+either searches after an observed notification, rejects its stale snapshot,
+or has a waiter available to receive the notification. The protocol uses a
+retry loop because other workers can claim the published task first.
+
+**Preservation.** After an empty scan, a worker snapshots `workGeneration`
+under `idleLock`, checks for shutdown, and scans the queues again.
+Publishers insert the work before incrementing the generation under the
+same lock. The outcomes depend on the order of the snapshot and notification.
+
+| Notification order | Effect |
 | --- | --- |
-| Enqueue with empty overflow and room in the ring | Append to `R`. |
-| Enqueue with a full ring or existing overflow | Append to `O` through the task's existing `overflowNext` link. |
-| Dequeue with a nonempty ring | Remove the head of `R`. |
-| Dequeue with an empty ring and nonempty overflow | Remove the head of `O`. |
-| Steal half | Remove an oldest-first prefix of up to half of the initial entries, rounded up. Return the first entry and push the rest into the caller's local deque. |
+| Before the snapshot | The mutex orders publication before the second scan. That scan can claim work still available from the published queue. |
+| After the snapshot, before the final generation check | The mismatch returns the worker to its search loop. |
+| After the final check | The notifier finds the poller role set or a condition waiter enrolled under the lock. With condition wait, unlock and entering the wait are atomic with respect to signaling. |
 
-The shared batch operation holds the queue mutex across the transfer. It
-caps the extra claims by a free-slot sample from the caller's local deque.
-The caller is that deque's owner, so peers can only free slots during the
-transfer. Each extra entry leaves the FIFO before the caller publishes it
-through an ordinary local push. The scheduler uses single-entry claims
-for the shared queue. Its batch-steal path targets other workers' local
-deques. [GlobalRunQueue.c](../src/GlobalRunQueue.c#L96) ·
-[Worker.c](../src/Worker.c#L146)
+Notifications can coalesce and may wake a different worker that is already
+able to search. Local yield needs no peer notification when returning to
+its own deque because that worker continues searching. If a thief
+republishes extra tasks in a destination deque, it notifies peers who may
+have scanned while the tasks were in transit.
+[Idle path and batch notification](../src/Worker.c#L125) ·
+[Generation check](../src/VM.c#L737) ·
+[POSIX condition wait](https://man7.org/linux/man-pages/man3/pthread_cond_wait.3p.html)
 
-Each wakeup with a publication right and each yielded task that cannot rejoin
-its local queue has one of these two insertion paths. Overflow uses the
-task's existing link, so queue pressure alone cannot discard a task and a
-new arrival stays behind older global entries. External submissions accepted
-during a run use the same shared path.
-A spawn to a local deque can return `EAGAIN` when its capacity check sees
-a full deque. In that case, the enqueue writes no slot and spawn rolls back
-its active count reservation before returning. [GlobalRunQueue.c](../src/GlobalRunQueue.c#L44) ·
-[VM.c](../src/VM.c#L286) · [Worker.c](../src/Worker.c#L224)
+**Checks.** The [idle snapshot probe](../tests/vm_probes.c#L190) publishes
+after the snapshot, across counter rollover, and checks that the wait
+returns without electing a poller. The
+[external wake test](../tests/scheduler_tests.c#L783) waits for poller
+election and submits work while no timer or readable FD can wake it.
 
-## 5. A submission cannot slip past the idle shutdown decision
+## 12. Only one idle worker owns blocking epoll at a time
 
-The active count covers tasks admitted through `vm_spawn()`, including
-reservations whose tasks are still being published. A task stays counted
-as it moves between queues, runs, yields, or parks. Its worker decrements
-the count when it processes `DONE`.
+**Invariant.** `blockingPoller` assigns at most one blocking epoll waiter.
+The condition bookkeeping satisfies
+`0 ≤ notifiedWorkers ≤ parkedWorkers` at `idleLock` boundaries.
 
-| Source of new work | How it interacts with idle shutdown |
-| --- | --- |
-| External submitter | Admission and the final idle check take `lifecycleLock`. Admission reserves the count before publishing to the shared queue and holds `lifecycleLock` through publication. If admission wins, the recheck sees its increment or a later count. If shutdown wins, a submitter observing `VM_STOPPING` gets `ESHUTDOWN`. |
-| Running task in this VM | Its parent remains counted throughout the spawn. The child is counted before the tail is published, so a thief can finish it immediately without dropping the count below the number of live tasks. The count cannot reach zero through this transition. |
+**Preservation.** All fields start clear. Under `idleLock`, a worker
+either takes the poller role or increments the condition waiter count
+before waiting. Signaling reserves at most the number of unnotified
+waiters. When a waiter returns, including a spurious return, it decrements
+the parked count and consumes one outstanding notification if present,
+preserving the inequality. The poller drains its eventfd notification
+under the lock and retains the role while its batch fits the available
+condition waiters and there is no pending work request for the poller.
+Otherwise it clears the role and signals peers for remaining work or
+pending I/O. A departing condition waiter can relay the poller handoff
+if it finds work to dispatch. Shutdown broadcasts to condition waiters
+and interrupts the poller. Nonblocking epoll scans can overlap the
+blocking poller, with §6 providing delivery uniqueness. A first readable
+registration interrupts an indefinite poll so it can adopt the raw-FD
+validation timeout.
+[Notification accounting](../src/VM.c#L24) ·
+[Poller election and handoff](../src/VM.c#L753)
 
-Before each run the startup gate orders any preloaded admissions before
-worker count checks. During a run, the only way to admit work from zero is
-the external path, which also orders that increment before a later idle
-recheck under the lock. When the VM returns to `VM_IDLE` after joins,
-submissions belong to the next run. A shutdown caused by a runtime error
-can leave admitted work pending for teardown. [VM.c](../src/VM.c) ·
-[Worker.c](../src/Worker.c)
+**Checks.** The [idle thief test](../tests/scheduler_tests.c#L837) keeps
+a parent running and checks that a blocked peer wakes and steals its child
+across repeated runs. The [raw close test](../tests/scheduler_tests.c#L937)
+closes an FD while the worker owns blocking epoll and checks that validation
+resumes the waiter with `EBADF`.
 
-**Partial startup.** The creator holds `lifecycleLock` across the creation
-loop and records the number of created workers. Every worker checks the
-run state after acquiring that lock. If a creation fails, the state is
-`VM_STOPPING` before any worker gets past the gate, so none dispatches.
-Each started worker decrements `liveWorkers` under the lock on exit.
-`vm_run()` waits for zero and attempts every corresponding join before
-returning. [VM.c](../src/VM.c#L348) · [Worker.c](../src/Worker.c#L236)
+## Running the checks
 
-## 6. A busy local queue cannot suppress global checks indefinitely
-
-The worker polls for events when there are registered waiters. It then
-decrements its countdown once per runnable-work search. Every 61st search
-checks the global queue before the local deque and resets the countdown.
-Other searches check the global queue when the local search finds no task.
-Both cases check the global queue before trying to steal from peers.
-Induction on the countdown gives a global-first attempt in any 61
-consecutive completed searches by that worker. By §4, taking an item
-from the global queue removes its oldest entry. If a ready item has `k`
-global entries ahead and a worker keeps making completed searches, at most
-`61 × (k + 1)` of that worker's subsequent searches are needed to select the
-item or have another worker select it first. The bound is in scheduler
-searches. A cooperative task can occupy its worker until it yields, parks,
-or returns. [Worker.c](../src/Worker.c#L125)
-
-## 7. An empty queue scan can safely block
-
-`worker_find_runnable_thread()` polls ready I/O without blocking, then checks
-the run queues. After an empty scan, the worker snapshots `workGeneration`
-under `idleLock`. If shutdown may be pending, it restarts the loop to make
-the decision under `lifecycleLock`. Otherwise it scans just the queues again
-before parking. Notifications completed before the snapshot order their queue
-publications before the second scan. A later notification either changes the
-generation before the worker enters the wait or wakes it after it has parked.
-[Worker.c](../src/Worker.c#L160)
-
-One idle worker at a time owns the blocking `epoll_wait`. Its peers park on
-the idle condition variable. Work publications signal available peers and
-interrupt the poller through an `eventfd` if more workers are needed. The
-poller stays in that role when peers can run the whole ready batch. If it
-returns to dispatch while I/O is pending, it signals a peer to take over.
-The shutdown transition wakes both kinds of sleepers. [VM.c](../src/VM.c)
-
-Both modes consume the ready batch in the same function, checking the
-waiter generation under `eventLock` and using the park handoff. The blocking
-poller holds neither `idleLock` nor `eventLock` during `epoll_wait`. While
-caller-owned readable FDs are registered, it wakes periodically to validate
-raw closes. Registering the first readable FD interrupts an indefinite wait
-so the poller can apply that timeout. [VM.c](../src/VM.c#L681)
-
-## 8. Verification
-
-The [probe driver](../tests/run_queue_probes.c) compiles the production deque
-with pause points that are disabled in a regular build. Pthreads and
-barriers force each ordering.
-
-| Forced pause | Required observation |
-| --- | --- |
-| Push has written its slot and the owner has yet to advance `bottom` | A thief claims older work and sees the new slot as unavailable. After publication it claims the new entry. |
-| Thief has sampled the indices and the owner wins the last entry | After rollover and reuse of the single physical slot, the delayed thief fails its old-index CAS. The replacement is claimed once. |
-| Thief has sampled the indices and another thief wins | The delayed thief fails the same stale CAS even after the owner reuses the slot. |
-| Owner has lowered `bottom` and pauses immediately before the last-item CAS | A thief that already sampled the old `bottom` wins the CAS. The owner returns empty. |
-| Batch thief owns `A` and the owner pops `E, D, C` | The batch returns `A` and publishes only `B`. |
-| Batch thief has copied its extra tasks and the destination tail is still unpublished | Peers cannot claim the copies from either queue. After publication, both copies can be claimed at the destination. |
-
-The scheduler suite also checks local claim uniqueness and index rollover,
-shared FIFO order across overflow and a capacity-limited batch transfer,
-overflow during external submission, and readiness arriving before the
-scheduler saves a parked context. [Scheduler tests](../tests/scheduler_tests.c)
-
-Run both suites on Linux.
+On Linux, the normal test target runs the scheduler suite and both
+deterministic probe binaries.
 
 ```sh
-work=$(mktemp -d)
-gcc -O2 -std=gnu11 -pthread -Iinclude tests/run_queue_probes.c -o "$work/probes"
-timeout 10s "$work/probes"
-make -B test
+timeout 30s make -B test
 ```
 
-The barriers make the pauses repeatable and introduce their own ordering.
-The tests check the forbidden outcomes under those schedules. The C11
-argument above covers the ordering of the production deque without those
-barriers.
+The deque probes compile production operations with pauses controlled by
+pthread barriers. The VM probes exercise production branches with a
+controlled worker-creation failure, join observations, and replay of actual
+epoll tokens. The tests establish the listed observations for their
+schedules. The barriers themselves add synchronization, so the C11
+ordering arguments supply the justification for production executions
+without those barriers. The progress bounds assume continued worker
+scheduling, working OS primitives, and eventual arrival of any event a
+task needs to finish.

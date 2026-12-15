@@ -17,6 +17,8 @@ SRCS := $(APP_SRCS) $(RUNTIME_SRCS)
 
 APP_BIN := $(BIN_DIR)/mnscheduler
 TEST_BIN := $(BIN_DIR)/scheduler_tests
+DEQUE_PROBE_BIN := $(BIN_DIR)/run_queue_probes
+VM_PROBE_BIN := $(BIN_DIR)/vm_probes
 BENCH_BIN := $(BIN_DIR)/scheduler_benchmark
 BENCH_FIB_N := 10
 SCALING_BIN := $(BIN_DIR)/scaling_benchmark
@@ -24,6 +26,7 @@ SCALING_ARGS ?=
 PYTHON ?= python3
 APP_OBJS := $(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(APP_SRCS) $(RUNTIME_SRCS))
 TEST_OBJS := $(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(TEST_SRCS))
+VM_PROBE_OBJS := $(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(filter-out src/VM.c,$(RUNTIME_SRCS)))
 BENCH_OBJS := $(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(BENCH_SRCS))
 PROFILE_FLAGS := -pg
 
@@ -38,6 +41,14 @@ $(APP_BIN): $(APP_OBJS)
 $(TEST_BIN): $(TEST_OBJS)
 	@mkdir -p $(@D)
 	$(CC) $^ $(LDFLAGS) -o $@
+
+$(DEQUE_PROBE_BIN): tests/run_queue_probes.c src/RunQueue.c $(RUNTIME_HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(VM_PROBE_BIN): tests/vm_probes.c $(VM_PROBE_OBJS) $(RUNTIME_HEADERS) src/VM.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $< $(VM_PROBE_OBJS) $(LDFLAGS) -o $@
 
 $(BENCH_BIN): $(BENCH_OBJS)
 	@mkdir -p $(@D)
@@ -54,8 +65,10 @@ $(BUILD_DIR)/obj/%.o: %.c $(RUNTIME_HEADERS)
 run: $(APP_BIN)
 	./$(APP_BIN)
 
-test: $(TEST_BIN)
+test: $(TEST_BIN) $(DEQUE_PROBE_BIN) $(VM_PROBE_BIN)
 	./$(TEST_BIN)
+	./$(DEQUE_PROBE_BIN)
+	./$(VM_PROBE_BIN)
 
 bench: $(BENCH_BIN)
 	./$(BENCH_BIN) green switch 32 1000 4

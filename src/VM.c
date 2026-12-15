@@ -217,7 +217,7 @@ int vm_init(struct VM *vm, int workerCount) {
     goto close_wake;
   }
 
-  if (initGlobalRunQueue(&vm->globalQueue, MAX_QUEUE_SIZE) != 0) {
+  if (initGlobalRunQueue(&vm->globalQueue) != 0) {
     error = errno;
     goto close_wake;
   }

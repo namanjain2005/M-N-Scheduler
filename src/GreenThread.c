@@ -62,7 +62,7 @@ struct GreenThread *gt_create(int id, GreenThreadFn fn, void *arg) {
   gt->vmOwned = false;
   gt->waiterIndex = -1;
   gt->waitError = 0;
-  gt->overflowNext = NULL;
+  gt->globalQueueNext = NULL;
   gt->stack_size = GT_DEFAULT_STACK_SIZE;
   gt->stack = malloc(gt->stack_size);
   if (!gt->stack) {

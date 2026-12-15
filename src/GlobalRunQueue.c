@@ -1,33 +1,28 @@
 #include "mnscheduler/GlobalRunQueue.h"
+#include "mnscheduler/RunQueue.h"
 
 #include <assert.h>
 #include <errno.h>
 
-int initGlobalRunQueue(struct GlobalRunQueue* queue, size_t capacity){
+int initGlobalRunQueue(struct GlobalRunQueue* queue){
     if (queue == NULL) {
         errno = EINVAL;
         return -1;
     }
-    if (initRunQueue(&queue->ring, capacity) != 0) {
-        return -1;
-    }
-
     int error = pthread_mutex_init(&queue->lock, NULL);
     if (error != 0) {
-        destroyRunQueue(&queue->ring);
         errno = error;
         return -1;
     }
-    queue->overflowHead = NULL;
-    queue->overflowTail = NULL;
-    queue->overflowCount = 0;
+    queue->head = NULL;
+    queue->tail = NULL;
+    queue->count = 0;
     return 0;
 }
 
 void destroyGlobalRunQueue(struct GlobalRunQueue* queue){
     if (queue != NULL) {
         pthread_mutex_destroy(&queue->lock);
-        destroyRunQueue(&queue->ring);
     }
 }
 
@@ -36,7 +31,7 @@ int isGlobalRunQueueEmpty(struct GlobalRunQueue* queue){
         return 1;
     }
     pthread_mutex_lock(&queue->lock);
-    int empty = queue->overflowHead == NULL && isRunQueueEmpty(&queue->ring);
+    int empty = queue->head == NULL;
     pthread_mutex_unlock(&queue->lock);
     return empty;
 }
@@ -48,34 +43,30 @@ int enqueueGlobalRunQueue(struct GlobalRunQueue* queue, struct GreenThread* gt){
     }
 
     pthread_mutex_lock(&queue->lock);
-    // Once overflow starts, new tasks join the backlog in FIFO order.
-    if (queue->overflowHead != NULL || enqueueRunQueue(&queue->ring, gt) != 0) {
-        gt->overflowNext = NULL;
-        if (queue->overflowTail == NULL) {
-            queue->overflowHead = gt;
-        } else {
-            queue->overflowTail->overflowNext = gt;
-        }
-        queue->overflowTail = gt;
-        queue->overflowCount++;
+    gt->globalQueueNext = NULL;
+    if (queue->tail == NULL) {
+        queue->head = gt;
+    } else {
+        queue->tail->globalQueueNext = gt;
     }
+    queue->tail = gt;
+    queue->count++;
     pthread_mutex_unlock(&queue->lock);
     return 0;
 }
 
 static struct GreenThread* dequeueLocked(struct GlobalRunQueue* queue){
-    struct GreenThread* gt = stealRunQueue(&queue->ring);
-    if (gt != NULL || queue->overflowHead == NULL) {
-        return gt;
+    struct GreenThread* gt = queue->head;
+    if (gt == NULL) {
+        return NULL;
     }
 
-    gt = queue->overflowHead;
-    queue->overflowHead = gt->overflowNext;
-    if (queue->overflowHead == NULL) {
-        queue->overflowTail = NULL;
+    queue->head = gt->globalQueueNext;
+    if (queue->head == NULL) {
+        queue->tail = NULL;
     }
-    queue->overflowCount--;
-    gt->overflowNext = NULL;
+    queue->count--;
+    gt->globalQueueNext = NULL;
     return gt;
 }
 
@@ -94,14 +85,14 @@ struct GreenThread* stealGlobalRunQueue(struct GlobalRunQueue* queue){
 }
 
 struct GreenThread* stealHalfGlobalRunQueue(struct GlobalRunQueue* queue, struct RunQueue* local){
-    if (queue == NULL || local == NULL || local == &queue->ring) {
+    if (queue == NULL || local == NULL) {
         return NULL;
     }
 
     pthread_mutex_lock(&queue->lock);
     struct GreenThread* first = dequeueLocked(queue);
     if (first != NULL) {
-        size_t extra = (runQueueSize(&queue->ring) + queue->overflowCount) / 2;
+        size_t extra = queue->count / 2;
         size_t freeSlots = local->capacity - runQueueSize(local);
         if (extra > freeSlots) {
             extra = freeSlots;
